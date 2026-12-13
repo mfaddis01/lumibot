@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import time
 import threading
@@ -163,12 +164,17 @@ TRADE_EVENT_LOG_COLUMNS = (
     "cash_event_raw_subtype",
     "cash_event_broker_name",
     "cash_event_broker_event_id",
+    "asset.contract_spec",
 )
 
 # Consolidate errors from different brokers into a single class that can be easily caught even
 # if the user decides to switch brokers.
 class LumibotBrokerAPIError(Exception):
     pass
+
+
+class OrderSubmissionUncertain(LumibotBrokerAPIError):
+    """A broker may have accepted a submission and must be queried before retrying."""
 
 
 # How a broker holds an order. One declaration per broker class (Broker.ORDER_SUPPORT)
@@ -186,12 +192,25 @@ _ORDER_SUPPORT_LABELS = {
     "stop_limit": "stop-limit orders",
     "trailing_stop": "trailing stop orders",
     "smart_limit": "smart limit orders",
+    "simple": "simple orders",
     "bracket": "bracket orders",
     "oto": "OTO orders",
     "oco": "OCO orders",
+    "multileg": "multi-leg orders",
+    "multileg_bracket": "multi-leg bracket orders",
     "trailing_leg": "trailing stop legs on bracket, OTO or OCO orders",
     "stop_limit_leg": "stop-limit legs on bracket or OTO orders",
 }
+
+_CAPABILITY_BASE_ORDER_TYPES = ("market", "limit", "stop", "stop_limit", "trailing_stop")
+_CAPABILITY_ORDER_TYPES = (*_CAPABILITY_BASE_ORDER_TYPES, "smart_limit")
+_CAPABILITY_COMPOUND_CLASSES = ("bracket", "oco", "oto")
+_CAPABILITY_ORDER_CLASSES = ("simple", "bracket", "oco", "oto", "multileg", "multileg_bracket")
+_CAPABILITY_EXTRA_FEATURES = ("trailing_leg", "stop_limit_leg")
+_SMART_LIMIT_SIMULATED_REASON = (
+    "LumiBot re-prices smart limit orders only while the strategy is running; "
+    "the last limit price stays at the broker when it stops."
+)
 
 
 class OrderSupport(tuple):
@@ -228,6 +247,7 @@ class Broker(ABC):
     # Metainfo
     IS_BACKTESTING_BROKER = False
     REQUIRES_ORDERS_THREAD = False
+    _REQUIRE_EXECUTION_PRICE_ON_OBSERVATION = False
 
     # Trading events flags
     NEW_ORDER = "new"
@@ -341,6 +361,7 @@ class Broker(ABC):
                 "cash_event_raw_subtype": cash_event.raw_subtype,
                 "cash_event_broker_name": cash_event.broker_name,
                 "cash_event_broker_event_id": cash_event.broker_event_id,
+                "asset.contract_spec": None,
             }
         else:
             new_row = (
@@ -377,6 +398,7 @@ class Broker(ABC):
                 cash_event.raw_subtype,
                 cash_event.broker_name,
                 cash_event.broker_event_id,
+                None,
             )
 
         self._trade_event_log_rows.append(new_row)
@@ -470,6 +492,7 @@ class Broker(ABC):
                 "cash_event_raw_subtype": raw_subtype,
                 "cash_event_broker_name": self.name,
                 "cash_event_broker_event_id": event_id,
+                "asset.contract_spec": None,
             }
         else:
             new_row = (
@@ -506,6 +529,7 @@ class Broker(ABC):
                 raw_subtype,
                 self.name,
                 event_id,
+                None,
             )
 
         self._trade_event_log_rows.append(new_row)
@@ -525,6 +549,8 @@ class Broker(ABC):
         # PERF: Backtesting is single-threaded, but SafeList lock acquisition shows up as
         # a measurable overhead in minute-level backtests. Use lock-free SafeLists in backtests
         # while keeping thread-safe lists for live brokers.
+        if not self.IS_BACKTESTING_BROKER:
+            Broker._enable_order_status_times()
         safelist_lock = None if self.IS_BACKTESTING_BROKER else self._lock
         # PERF: Backtests remove orders by `identifier` extremely frequently as they move through
         # the order-state buckets (unprocessed -> new -> partial -> filled/canceled/error). A
@@ -543,6 +569,7 @@ class Broker(ABC):
         self._error_orders = SafeList(safelist_lock)
         self._filled_positions = SafeList(safelist_lock)
         self._subscribers = SafeList(safelist_lock)
+        self.stream = None
         self._is_stream_subscribed = False
         self._tracked_orders_cache_key = None
         self._tracked_orders_cache_value = []
@@ -658,6 +685,28 @@ class Broker(ABC):
                 self._order_contradiction("unowned_order_callback")
             except Exception:
                 pass
+
+    @staticmethod
+    def _enable_order_status_times():
+        """Live processes record when an order status changed; backtests skip the clock call."""
+        # Do not import Order here: scheduled runs keep it unloaded until an order exists.
+        import sys
+
+        from lumibot.entities import _status_clock
+
+        _status_clock.ENABLED = True
+        order_module = sys.modules.get("lumibot.entities.order")
+        if order_module is not None:
+            order_module.Order._record_status_times = True
+
+    def _speed_summary(self):
+        """The live speed recorder for this broker (see lumibot.tools.speed_summary)."""
+        recorder = self.__dict__.get("_speed_summary_recorder")
+        if recorder is None:
+            from lumibot.tools.speed_summary import SpeedSummary
+
+            recorder = self.__dict__.setdefault("_speed_summary_recorder", SpeedSummary())
+        return recorder
 
     def _record_fill_callback_entry(self):
         if not self.IS_BACKTESTING_BROKER:
@@ -1272,14 +1321,149 @@ class Broker(ABC):
         last_refresh = cache.get(strategy_name)
         if last_refresh is not None and now - last_refresh < ttl_seconds:
             return
+        # A strategy that asks for positions gets a fresh read (ttl 0). Only the
+        # per-iteration sync before on_trading_iteration may be skipped while idle.
 
         self.sync_positions(strategy)
         cache[strategy_name] = now
+
+    # ----- Idle read skip ----------------------------------------------------
+    # Live only. While a strategy has nothing that can still change at the broker,
+    # its per-iteration order-list and account reads are served from the last good
+    # read instead of asking the broker again. Safety rules (real money):
+    #   * any submit, modify, cancel or trade event since those reads -> read again
+    #     (an "activity epoch"; a read that started before the activity does not count);
+    #   * any tracked order that is UNKNOWN or still working (NEW, SUBMITTED, OPEN,
+    #     PARTIALLY FILLED, CANCELLING ...) -> read;
+    #   * a canceled, rejected or expired order keeps reads going for
+    #     ``ended_order_watch_seconds`` after LumiBot first sees it end (late fills);
+    #   * a submit that ended without a broker order id (timeout, server error,
+    #     missing id) keeps reads going for ``unresolved_submit_watch_seconds``;
+    #   * the last good read is never older than LUMIBOT_IDLE_SYNC_MAX_AGE seconds
+    #     (default 30, 0 turns the skip off): a periodic full-read backstop;
+    #   * before any order action after a served (skipped) read, the order list is
+    #     read again first (``_fresh_read_before_order_action``).
+    # Brokers opt in with STAMPS_GOOD_READS = True and by calling
+    # _note_orders_list_ok / _note_account_read_ok after a successful read; other
+    # brokers never skip and never get the unresolved-submit watch.
+    STAMPS_GOOD_READS = False
+    ended_order_watch_seconds = 120.0
+    unresolved_submit_watch_seconds = 300.0
+
+    def _note_order_activity(self):
+        self._order_activity_epoch = getattr(self, "_order_activity_epoch", 0) + 1
+
+    def _note_orders_list_ok(self, epoch_before):
+        self._orders_list_ok = (time.monotonic(), epoch_before)
+        self._idle_served_since_read = False
+
+    def _note_account_read_ok(self, epoch_before):
+        self._account_read_ok = (time.monotonic(), epoch_before)
+        self._account_skipped_since_read = False
+
+    def _note_unresolved_submit(self, order=None, submitted_at=None, returned_at=None):
+        """A submit ended without a broker id: the order may still be live at the broker.
+
+        Only brokers that stamp their reads (STAMPS_GOOD_READS) watch for it; the order
+        is remembered so the adapter can re-attach it when it shows up in the order list.
+        """
+        if not getattr(self, "STAMPS_GOOD_READS", False):
+            return
+        watch = float(getattr(self, "unresolved_submit_watch_seconds", 300.0) or 0.0)
+        now = time.monotonic()
+        self._unresolved_submit_until = now + watch
+        if order is not None:
+            pending = self.__dict__.setdefault("_unresolved_submits", [])
+            pending[:] = [item for item in pending if item["until"] > now and item["order"] is not order]
+            pending.append({"order": order, "submitted_at": submitted_at, "returned_at": returned_at,
+                            "until": now + watch, "warned": False})
+        Broker._note_order_activity(self)
+        logger.warning(
+            "Order submit ended without a broker order id (%s); the order list is read every "
+            "iteration for %.0f s so an order that reached the broker is seen. Open account orders "
+            "LumiBot does not manage are named in a separate warning.",
+            getattr(getattr(order, "asset", None), "symbol", "order"),
+            float(getattr(self, "unresolved_submit_watch_seconds", 300.0) or 0.0),
+        )
+
+    @staticmethod
+    def _idle_sync_max_age():
+        raw = os.environ.get("LUMIBOT_IDLE_SYNC_MAX_AGE")
+        if raw is None or not str(raw).strip():
+            return 30.0
+        try:
+            value = float(raw)
+        except ValueError:
+            return 30.0
+        return value if value > 0 and math.isfinite(value) else 0.0
+
+    def _order_may_still_change(self, order, now) -> bool:
+        if order.status == Order.OrderStatus.UNKNOWN or order.is_active():
+            return True
+        if order.is_filled():
+            return any(child.is_active() for child in (getattr(order, "child_orders", None) or []))
+        # Canceled, rejected, expired: a late fill can still arrive for a while.
+        first_seen = self.__dict__.setdefault("_ended_order_first_seen", {})
+        seen = first_seen.setdefault(str(order.identifier), now)
+        return now - seen < float(getattr(self, "ended_order_watch_seconds", 120.0) or 0.0)
+
+    def idle_read_skip_age(self, strategy):
+        """Seconds since the last good order-list and account read when both may be reused, else None."""
+        if self.IS_BACKTESTING_BROKER:
+            return None
+        max_age = self._idle_sync_max_age()
+        orders_ok = getattr(self, "_orders_list_ok", None)
+        acct_ok = getattr(self, "_account_read_ok", None)
+        if max_age <= 0 or orders_ok is None or acct_ok is None:
+            return None
+        epoch = getattr(self, "_order_activity_epoch", 0)
+        if orders_ok[1] != epoch or acct_ok[1] != epoch:
+            return None
+        if getattr(self, "_held_trades", None):
+            return None
+        queued = getattr(getattr(self, "_orders_queue", None), "queue", None)
+        if queued:
+            return None
+        now = time.monotonic()
+        if now < float(getattr(self, "_unresolved_submit_until", 0.0) or 0.0):
+            return None
+        age = now - min(orders_ok[0], acct_ok[0])
+        if age < 0 or age >= max_age:
+            return None
+        try:
+            name = self._strategy_name_from_input(strategy)
+            for order in self.get_tracked_orders(name):
+                if self._order_may_still_change(order, now):
+                    return None
+        except Exception:
+            return None
+        self._idle_served_since_read = True
+        self._account_skipped_since_read = True
+        return age
+
+    def _before_order_action(self, strategy_name):
+        """Fresh order read if the last reads were served idle, then mark order activity."""
+        Broker._fresh_read_before_order_action(self, strategy_name)
+        Broker._note_order_activity(self)
+
+    def _fresh_read_before_order_action(self, strategy_name):
+        """Read the order list before an order action when the last reads were served idle."""
+        if getattr(self, "IS_BACKTESTING_BROKER", False) or not getattr(self, "_idle_served_since_read", False):
+            return
+        orders_ok = getattr(self, "_orders_list_ok", None)
+        age = time.monotonic() - orders_ok[0] if orders_ok else float("nan")
+        logger.info("[IdleRead] reading orders before an order action; last read %.1f s old", age)
+        self._idle_served_since_read = False
+        try:
+            self.sync_orders(strategy_name)
+        except Exception as exc:
+            logger.warning("Order read before an order action failed: %s", exc)
 
     def _invalidate_order_caches(self):
         self._tracked_orders_cache_key = None
         self._tracked_orders_filter_cache.clear()
         self._active_tracked_orders_filter_cache.clear()
+        self.__dict__.pop("_bucket_filter_indexes", None)
 
     @staticmethod
     def _iter_order_tree(orders):
@@ -1391,7 +1575,9 @@ class Broker(ABC):
                 return
             if order is not incoming:
                 if incoming.order_class == Order.OrderClass.MULTILEG and incoming.asset.asset_type == "multileg":
-                    order.asset = incoming.asset
+                    if order.asset != incoming.asset:
+                        order.asset = incoming.asset
+                        self._invalidate_order_caches()
                 order.quantity = incoming.quantity
                 order.avg_fill_price = incoming.avg_fill_price
                 order.error_message = incoming.error_message
@@ -1565,12 +1751,29 @@ class Broker(ABC):
         also serves adapters without a venue-specific reducer.
         """
 
+        cumulative = getattr(matched_order, "filled_quantity", None)
+        if cumulative is None and matched_order.is_filled():
+            cumulative = matched_order.quantity
+        if cumulative is not None:
+            total = Decimal(str(cumulative))
+            if not total.is_finite() or total < 0 or total > Decimal(str(matched_order.quantity)):
+                raise ValueError("Broker cumulative fill quantity is invalid")
+            processed = sum((Decimal(str(t.quantity)) for t in order_lumi.transactions), Decimal(0))
+            processed = max(processed, getattr(order_lumi, "_broker_synced_filled_quantity", Decimal(0)))
+            if total < processed:
+                # A snapshot missing a known execution also cannot set current terms.
+                return False
+            if (self._REQUIRE_EXECUTION_PRICE_ON_OBSERVATION
+                    and total > processed and matched_order.avg_fill_price is None):
+                raise ValueError("Broker reported a new execution without an execution price")
+
         previous_status = order_lumi.status
         previously_closed = order_lumi._closed_event.is_set()
         changed = False
         if (matched_order.order_class == Order.OrderClass.MULTILEG
                 and matched_order.asset.asset_type == "multileg" and order_lumi.asset != matched_order.asset):
             order_lumi.asset = matched_order.asset
+            self._invalidate_order_caches()
             changed = True
         if matched_order.child_orders:
             order_lumi.child_orders = [
@@ -1589,18 +1792,7 @@ class Broker(ABC):
                 setattr(order_lumi, order_attr, broker_value)
                 changed = True
 
-        cumulative = getattr(matched_order, "filled_quantity", None)
-        if cumulative is None and matched_order.is_filled():
-            cumulative = matched_order.quantity
         if cumulative is not None:
-            total = Decimal(str(cumulative))
-            if not total.is_finite() or total < 0 or total > Decimal(str(matched_order.quantity)):
-                raise ValueError("Broker cumulative fill quantity is invalid")
-            processed = sum((Decimal(str(t.quantity)) for t in order_lumi.transactions), Decimal(0))
-            processed = max(processed, getattr(order_lumi, "_broker_synced_filled_quantity", Decimal(0)))
-            if total < processed:
-                # Older observations cannot erase immutable execution receipts.
-                return changed
             if total > processed and matched_order.avg_fill_price is not None:
                 if not self._reconcile_cumulative_execution(
                     order_lumi, total, matched_order.avg_fill_price,
@@ -1643,6 +1835,12 @@ class Broker(ABC):
         """Adapter boundary for verified strategy history versus account visibility."""
         return orders
 
+    def _local_orders_for_strategy_sync(self, strategy_name):
+        return self.get_all_orders()
+
+    def _iter_executable_order_tree(self, orders):
+        return self._iter_order_tree(orders)
+
     def sync_orders(self, strategy):
         """Sync broker orders into Lumibot without promoting stale terminal history.
 
@@ -1655,10 +1853,10 @@ class Broker(ABC):
 
         strategy_name = self._strategy_name_from_input(strategy)
         orders_broker = self._orders_for_strategy_sync(self._pull_all_orders(strategy_name, strategy), strategy)
-        orders_broker = list(self._iter_order_tree(orders_broker))
+        orders_broker = list(self._iter_executable_order_tree(orders_broker))
 
         changed = False
-        orders_lumi = self.get_all_orders()
+        orders_lumi = self._local_orders_for_strategy_sync(strategy_name)
 
         observation_errors = []
         for order in orders_broker:
@@ -1685,7 +1883,7 @@ class Broker(ABC):
                 observation_errors.append(exc)
                 logger.error("Could not reconcile broker order %s (%s)", order.identifier, type(exc).__name__)
 
-        broker_identifiers = self._get_all_order_identifiers(orders_broker)
+        broker_identifiers = {order.identifier for order in orders_broker}
         for order_lumi in orders_lumi:
             if order_lumi.identifier in broker_identifiers:
                 continue
@@ -1794,6 +1992,15 @@ class Broker(ABC):
 
     # =========Market functions=======================
 
+    def get_order_size_rules(self, asset, quote=None):
+        """Smallest valid order and quantity step for an instrument, or None when unknown.
+
+        Returns ``{"min_quantity", "quantity_step", "contract_size", "quantity_unit"}``
+        (Decimals, ``quantity_unit`` is ``"contracts"`` or ``"base"``). Brokers that know
+        their instruments' sizing override this; the base broker does not know it.
+        """
+        return None
+
     def get_contract_spec(self, asset, quote=None):
         """Return explicit instrument terms from the asset or selected data source."""
         spec = getattr(asset, "contract_spec", None)
@@ -1801,7 +2008,12 @@ class Broker(ABC):
             return spec
         getter = getattr(self.data_source, "get_contract_spec", None)
         if callable(getter):
-            return getter(asset, quote)
+            spec = getter(asset, quote)
+            if isinstance(asset, Asset):
+                # Keep the terms already resolved for execution available to event exports.
+                # This is provenance, not a cache: another quote must still reach the source.
+                asset._resolved_contract_spec = spec
+            return spec
         raise ValueError("Derivative contract terms are unavailable; supply Asset.contract_spec or provider metadata")
 
     def get_contract_exposure(self, asset, quantity, price, quote=None):
@@ -2417,12 +2629,17 @@ class Broker(ABC):
             self._partially_filled_orders.remove(order.identifier, key="identifier")
             order.status = self.CANCELED_ORDER
             order.set_canceled()
-            self._canceled_orders.append(order)
+            # A repeated cancel event for the same order must not track it twice.
+            if order not in self._canceled_orders:
+                self._canceled_orders.append(order)
         return order
 
     def _process_partially_filled_order(self, order, price, quantity):
         with self._lock:
             self._new_orders.remove(order.identifier, key="identifier")
+            # Like a full fill, a partial fill moves the order out of every
+            # earlier bucket; one left in "unprocessed" is listed twice as active.
+            self._unprocessed_orders.remove(order.identifier, key="identifier")
             order.add_transaction(price, quantity)
             order.status = self.PARTIALLY_FILLED_ORDER
             order.set_partially_filled()
@@ -2631,7 +2848,30 @@ class Broker(ABC):
         dt_now_utc = datetime.now(timezone.utc)
 
         date = date if date is not None else dt_now_utc
-        trading_hours = mkt_cal.schedule(start_date=date, end_date=date + pd.DateOffset(weeks=1)).head(2)
+        # The live executor asks for the open/close every second. A calendar's schedule
+        # depends only on the calendar day of `start_date` (pandas_market_calendars strips
+        # time and timezone in `clean_dates`), so the two-row result is reused for the same
+        # market and day instead of rebuilding a one-week schedule each call. On an idle
+        # bot that rebuild was most of the CPU it used between iterations.
+        try:
+            cache_day = pd.Timestamp(date).tz_localize(None).normalize()
+        except Exception:
+            cache_day = None
+        cache = getattr(self, "_market_hours_schedule_cache", None)
+        if cache is None:
+            cache = {}
+            try:
+                self._market_hours_schedule_cache = cache
+            except Exception:
+                pass
+        cache_key = (market, cache_day)
+        trading_hours = cache.get(cache_key) if cache_day is not None else None
+        if trading_hours is None:
+            trading_hours = mkt_cal.schedule(start_date=date, end_date=date + pd.DateOffset(weeks=1)).head(2)
+            if cache_day is not None:
+                if len(cache) >= 16:
+                    cache.clear()
+                cache[cache_key] = trading_hours
 
         row = 0 if not next else 1
         th = trading_hours.iloc[row, :]
@@ -2712,7 +2952,59 @@ class Broker(ABC):
         check if the limit timestamp was reached"""
         return True
 
+    def _session_close_time(self, now_utc=None):
+        """Close (UTC, with extended minutes) of the initialized-calendar session open now.
+
+        Sessions such as ``us_futures`` open in the evening and belong to the next calendar
+        row, so the row for today's date can already be closed while the market is open.
+        Returns ``None`` when no initialized session contains ``now_utc``.
+        """
+        trading_days = getattr(self, "_trading_days", None)
+        if trading_days is None or getattr(trading_days, "empty", False):
+            return None
+        try:
+            now_utc = now_utc or datetime.now(timezone.utc)
+            now_utc = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
+            # Converting every row to UTC sessions is pandas-heavy and the live loop calls
+            # this every second. The converted (open, close) list only changes when a new
+            # calendar is initialized or the extended minutes change, so it is built once
+            # per (frame, extended minutes) and only the cheap comparison runs per call.
+            extended_minutes = self.extended_trading_minutes
+            cached = getattr(self, "_session_bounds_cache", None)
+            if cached is not None and cached[0] is trading_days and cached[1] == extended_minutes:
+                sessions = cached[2]
+            else:
+                sessions = []
+                rows = trading_days
+                if "market_close" not in getattr(rows, "columns", ()):
+                    rows = rows.reset_index()
+                for row in rows.itertuples(index=False):
+                    market_open = getattr(row, "market_open", None)
+                    market_close = getattr(row, "market_close", None)
+                    if market_open is None or market_close is None:
+                        continue
+                    market_open = pd.Timestamp(market_open)
+                    market_close = pd.Timestamp(market_close)
+                    market_open = market_open.tz_localize("UTC") if market_open.tzinfo is None else market_open.tz_convert("UTC")
+                    market_close = market_close.tz_localize("UTC") if market_close.tzinfo is None else market_close.tz_convert("UTC")
+                    market_close = market_close + timedelta(minutes=extended_minutes)
+                    sessions.append((market_open, market_close))
+                try:
+                    # Keep a reference to the frame itself so identity cannot be reused.
+                    self._session_bounds_cache = (trading_days, extended_minutes, sessions)
+                except Exception:
+                    pass
+            for market_open, market_close in sessions:
+                if market_open <= now_utc <= market_close:
+                    return market_close
+        except Exception:
+            return None
+        return None
+
     def market_close_time(self):
+        session_close = self._session_close_time()
+        if session_close is not None:
+            return self.utc_to_local(session_close)
         return self.utc_to_local(self.market_hours(close=True))
 
     def market_open_time(self):
@@ -2865,7 +3157,8 @@ class Broker(ABC):
 
     def get_time_to_close(self):
         """Return the remaining time for the market to close in seconds"""
-        market_hours = self.market_hours(close=True)
+        session_close = self._session_close_time()
+        market_hours = session_close if session_close is not None else self.market_hours(close=True)
         close_time = self.utc_to_local(market_hours)
         current_time = datetime.now().astimezone(tz=_local_tz())
         if self.is_market_open():
@@ -2967,35 +3260,267 @@ class Broker(ABC):
 
     # =========Orders and assets functions=================
 
+    def _lookup_order_in_bucket(self, bucket, key: str):
+        """O(1) order lookup by stringified identifier across SafeOrderDict and SafeList buckets.
+
+        SafeOrderDict already maintains an identifier-keyed dict. For SafeList buckets (such as
+        `_filled_orders`, which can accumulate 16,000+ orders in intraday backtests), maintain
+        an incremental dict index that indexes only newly appended tail elements when no removal
+        occurred, falling back to a full rebuild on remove/trim.
+        """
+        fast_get = getattr(bucket, "get_by_identifier", None)
+        if fast_get is not None:
+            return fast_get(key)
+
+        caches = getattr(self, "_order_bucket_id_indexes", None)
+        if caches is None:
+            caches = {}
+            self._order_bucket_id_indexes = caches
+
+        bucket_id = id(bucket)
+        items = bucket.get_list()
+        rev = getattr(bucket, "revision", None)
+        n = len(items)
+        is_backtesting = bool(getattr(self, "IS_BACKTESTING_BROKER", False))
+        entry = caches.get(bucket_id)
+        if entry is not None:
+            idx_map, prev_rev, prev_len = entry
+            if prev_rev == rev and prev_len == n:
+                found = idx_map.get(key)
+                if found is not None:
+                    oid = getattr(found, "identifier", None)
+                    if is_backtesting or (oid is not None and (oid if isinstance(oid, str) else str(oid)) == key):
+                        return found
+                elif is_backtesting:
+                    return None
+                # Live broker miss or in-place identifier mutation (e.g. Alpaca _modify_order):
+                # rebuild the small live bucket index before concluding the order is absent.
+            # Append-only growth: revision increased by exactly the number of appended items
+            elif rev is not None and prev_rev is not None and n > prev_len and (rev - prev_rev) == (n - prev_len):
+                for order in items[prev_len:]:
+                    oid = getattr(order, "identifier", None)
+                    if oid is not None:
+                        s = oid if isinstance(oid, str) else str(oid)
+                        if s not in idx_map:
+                            idx_map[s] = order
+                caches[bucket_id] = (idx_map, rev, n)
+                found = idx_map.get(key)
+                if found is not None:
+                    oid = getattr(found, "identifier", None)
+                    if is_backtesting or (oid is not None and (oid if isinstance(oid, str) else str(oid)) == key):
+                        return found
+                elif is_backtesting:
+                    return None
+
+        idx_map = {}
+        for order in items:
+            oid = getattr(order, "identifier", None)
+            if oid is not None:
+                s = oid if isinstance(oid, str) else str(oid)
+                if s not in idx_map:
+                    idx_map[s] = order
+        caches[bucket_id] = (idx_map, rev, n)
+        return idx_map.get(key)
+
     def get_tracked_order(self, identifier, use_placeholders=False):
         """get a tracked order given an identifier"""
-        tracked_orders = list(self._tracked_orders)
-        if use_placeholders:
-            tracked_orders.extend(self._placeholder_orders.get_list())
-        for order in tracked_orders:
-            if self.identifiers_equal(order.identifier, identifier):
-                return order
+        if identifier is None:
+            return None
+        key = identifier if isinstance(identifier, str) else str(identifier)
+        with self._lock:
+            for bucket in (
+                self._unprocessed_orders,
+                self._new_orders,
+                self._partially_filled_orders,
+                self._filled_orders,
+                self._error_orders,
+                self._canceled_orders,
+                self._placeholder_orders,
+            ):
+                found = self._lookup_order_in_bucket(bucket, key)
+                if found is not None:
+                    return found
         return None
+
+    def _sync_bucket_filter_index(self, bucket):
+        """Incrementally maintain per-strategy and per-(strategy, asset) queues for one order bucket.
+
+        In high-trade-count backtests (16,000+ fills), ``_filled_orders`` receives monotonic
+        appends and periodic ``trim_to_last`` front-trims. Tracking ``trimmed_count`` and
+        ``non_fifo_revision`` lets us pop only trimmed entries from the front and append only
+        newly added entries to the back in O(delta) time, avoiding O(N^2) rebuilds. Any non-FIFO
+        mutation (remove/replace) triggers a single clean rebuild for that bucket.
+        """
+        indexes = self.__dict__.get("_bucket_filter_indexes")
+        if indexes is None:
+            indexes = {}
+            self.__dict__["_bucket_filter_indexes"] = indexes
+        bucket_id = id(bucket)
+        items = bucket.get_list()
+        cur_len = len(items)
+        cur_rev = getattr(bucket, "revision", None)
+        cur_trimmed = getattr(bucket, "trimmed_count", None)
+        cur_non_fifo = getattr(bucket, "non_fifo_revision", None)
+        cur_total_seq = (cur_trimmed + cur_len) if cur_trimmed is not None else None
+        state = indexes.get(bucket_id)
+        if state is not None and state[0] is bucket:
+            prev_rev, prev_trimmed, prev_non_fifo, prev_total_seq, by_strat, by_asset, by_strat_asset = state[1:]
+            if cur_rev is not None and prev_rev == cur_rev and prev_total_seq == cur_total_seq:
+                return by_strat, by_asset, by_strat_asset
+            if (
+                cur_trimmed is not None
+                and prev_trimmed is not None
+                and cur_non_fifo is not None
+                and cur_non_fifo == prev_non_fifo
+                and cur_trimmed >= prev_trimmed
+                and cur_total_seq >= prev_total_seq
+            ):
+                if cur_trimmed > prev_trimmed:
+                    for mapping in (by_strat, by_asset, by_strat_asset):
+                        empty_keys = []
+                        for k, (seqs, orders) in mapping.items():
+                            while seqs and seqs[0] < cur_trimmed:
+                                seqs.popleft()
+                                orders.popleft()
+                            if not seqs:
+                                empty_keys.append(k)
+                        for k in empty_keys:
+                            del mapping[k]
+                appended = cur_total_seq - prev_total_seq
+                if appended > 0:
+                    start_idx = max(0, cur_len - appended)
+                    seq = cur_trimmed + start_idx
+                    for order in items[start_idx:]:
+                        s_name = order.strategy
+                        a_obj = order.asset
+                        entry = by_strat.get(s_name)
+                        if entry is None:
+                            entry = (deque(), deque())
+                            by_strat[s_name] = entry
+                        entry[0].append(seq)
+                        entry[1].append(order)
+
+                        entry = by_asset.get(a_obj)
+                        if entry is None:
+                            entry = (deque(), deque())
+                            by_asset[a_obj] = entry
+                        entry[0].append(seq)
+                        entry[1].append(order)
+
+                        sa_key = (s_name, a_obj)
+                        entry = by_strat_asset.get(sa_key)
+                        if entry is None:
+                            entry = (deque(), deque())
+                            by_strat_asset[sa_key] = entry
+                        entry[0].append(seq)
+                        entry[1].append(order)
+                        seq += 1
+                indexes[bucket_id] = (
+                    bucket,
+                    cur_rev,
+                    cur_trimmed,
+                    cur_non_fifo,
+                    cur_total_seq,
+                    by_strat,
+                    by_asset,
+                    by_strat_asset,
+                )
+                return by_strat, by_asset, by_strat_asset
+
+        by_strat = {}
+        by_asset = {}
+        by_strat_asset = {}
+        base_seq = cur_trimmed if cur_trimmed is not None else 0
+        for offset, order in enumerate(items):
+            seq = base_seq + offset
+            s_name = order.strategy
+            a_obj = order.asset
+            entry = by_strat.get(s_name)
+            if entry is None:
+                entry = (deque(), deque())
+                by_strat[s_name] = entry
+            entry[0].append(seq)
+            entry[1].append(order)
+
+            entry = by_asset.get(a_obj)
+            if entry is None:
+                entry = (deque(), deque())
+                by_asset[a_obj] = entry
+            entry[0].append(seq)
+            entry[1].append(order)
+
+            sa_key = (s_name, a_obj)
+            entry = by_strat_asset.get(sa_key)
+            if entry is None:
+                entry = (deque(), deque())
+                by_strat_asset[sa_key] = entry
+            entry[0].append(seq)
+            entry[1].append(order)
+        indexes[bucket_id] = (
+            bucket,
+            cur_rev,
+            cur_trimmed,
+            cur_non_fifo,
+            cur_total_seq,
+            by_strat,
+            by_asset,
+            by_strat_asset,
+        )
+        return by_strat, by_asset, by_strat_asset
 
     def get_tracked_orders(self, strategy=None, asset=None) -> list[Order]:
         """get all tracked orders for a given strategy"""
         strategy_name = self._strategy_name_from_input(strategy)
-        tracked_orders = self._tracked_orders
-        cache_key = (self._tracked_orders_cache_key, strategy_name, asset)
-        cached = self._tracked_orders_filter_cache.get(cache_key)
-        if cached is not None or cache_key in self._tracked_orders_filter_cache:
-            return list(cached)
-
         if strategy_name is None and asset is None:
-            result = list(tracked_orders)
-        else:
-            result = []
-            for order in tracked_orders:
-                if (strategy_name is None or order.strategy == strategy_name) and (asset is None or order.asset == asset):
-                    result.append(order)
+            return list(self._tracked_orders)
 
-        self._cache_result(self._tracked_orders_filter_cache, cache_key, result)
-        return list(result)
+        with self._lock:
+            cache_key = (
+                getattr(self._unprocessed_orders, "revision", 0),
+                getattr(self._new_orders, "revision", 0),
+                getattr(self._partially_filled_orders, "revision", 0),
+                getattr(self._filled_orders, "revision", 0),
+                getattr(self._error_orders, "revision", 0),
+                getattr(self._canceled_orders, "revision", 0),
+                getattr(self._placeholder_orders, "revision", 0),
+            )
+            filter_key = (cache_key, strategy_name, asset)
+            cached = self._tracked_orders_filter_cache.get(filter_key)
+            if cached is not None or filter_key in self._tracked_orders_filter_cache:
+                return list(cached)
+
+            result: list[Order] = []
+            for bucket in (
+                self._unprocessed_orders,
+                self._new_orders,
+                self._partially_filled_orders,
+                self._filled_orders,
+                self._error_orders,
+                self._canceled_orders,
+                self._placeholder_orders,
+            ):
+                items = bucket.get_list()
+                if not items:
+                    continue
+                if len(items) >= 32:
+                    by_strat, by_asset, by_strat_asset = self._sync_bucket_filter_index(bucket)
+                    if strategy_name is not None and asset is not None:
+                        matched = by_strat_asset.get((strategy_name, asset))
+                    elif strategy_name is not None:
+                        matched = by_strat.get(strategy_name)
+                    else:
+                        matched = by_asset.get(asset)
+                    if matched:
+                        result.extend(matched[1])
+                else:
+                    for order in items:
+                        if (strategy_name is None or order.strategy == strategy_name) and (
+                            asset is None or order.asset == asset
+                        ):
+                            result.append(order)
+
+            self._cache_result(self._tracked_orders_filter_cache, filter_key, result)
+            return list(result)
 
     def _order_checkpoint_account_identity(self):
         return getattr(self, "account_number", None)
@@ -3039,7 +3564,7 @@ class Broker(ABC):
         if state.get("owner") != getattr(self, "order_ownership_id", None):
             raise ValueError("Order checkpoint belongs to a different instance")
         strategy_name = self._strategy_name_from_input(strategy)
-        orders = list(self._iter_order_tree([Order.from_dict(row) for row in state.get("orders", [])]))
+        orders = list(self._iter_executable_order_tree([Order.from_dict(row) for row in state.get("orders", [])]))
         # Bracket/OCO stop and target are saved by identifier; relink them so a
         # restarted bot still treats them as one cancel-the-other pair.
         Order._relink_dependent_orders(orders)
@@ -3199,6 +3724,8 @@ class Broker(ABC):
 
     def modify_order(self, order, stop_price: Union[float, None] = None, limit_price: Union[float, None] = None, *, quantity=None):
         """Modify an order. Quantity, when supported, is the new total including fills."""
+        if not getattr(self, "IS_BACKTESTING_BROKER", False):
+            Broker._before_order_action(self, getattr(order, "strategy", None))
         changes = {"stop_price": stop_price, "limit_price": limit_price}
         # Preserve older adapters' price-only signatures for compatible callers.
         if quantity is not None:
@@ -3224,6 +3751,163 @@ class Broker(ABC):
         if isinstance(value, tuple):
             return value[0], value[1]
         return value, None
+
+    @classmethod
+    def _build_capabilities_from_declaration(
+        cls,
+        declaration: dict,
+        *,
+        execution_mode: str,
+        atomic_multileg_default: bool,
+    ) -> dict:
+        name = cls.__name__
+        single_trade_mode = execution_mode == "single_trade"
+
+        def _unpack(feature: str) -> tuple[str, str | None]:
+            value = declaration.get(feature, ORDER_UNKNOWN)
+            if isinstance(value, tuple):
+                return value[0], value[1]
+            return value, None
+
+        def _supported_in_mode(status: str) -> bool:
+            if single_trade_mode:
+                return status == ORDER_NATIVE
+            return status in (ORDER_NATIVE, ORDER_SIMULATED)
+
+        def _feature_entry(feature: str, status: str, reason: str | None = None) -> dict:
+            entry = {
+                "status": status,
+                "supportedInMode": _supported_in_mode(status),
+            }
+            if reason is None and status in (ORDER_UNSUPPORTED, ORDER_SIMULATED):
+                label = _ORDER_SUPPORT_LABELS.get(feature, feature)
+                if status == ORDER_SIMULATED:
+                    reason = (
+                        f"LumiBot simulates {label} on {name}; they only work while the strategy is running."
+                    )
+                else:
+                    reason = f"{label[0].upper() + label[1:]} are not supported by {name}."
+            if reason:
+                entry["reason"] = reason
+            return entry
+
+        features: dict[str, dict] = {}
+        for order_type in _CAPABILITY_BASE_ORDER_TYPES:
+            status, reason = _unpack(order_type)
+            features[order_type] = _feature_entry(order_type, status, reason)
+
+        # Smart limit rides on limit orders and is always simulated while the strategy runs.
+        limit_status = features["limit"]["status"]
+        if limit_status in (ORDER_NATIVE, ORDER_SIMULATED):
+            features["smart_limit"] = _feature_entry("smart_limit", ORDER_SIMULATED, _SMART_LIMIT_SIMULATED_REASON)
+        elif limit_status == ORDER_UNSUPPORTED:
+            features["smart_limit"] = _feature_entry(
+                "smart_limit",
+                ORDER_UNSUPPORTED,
+                features["limit"].get("reason"),
+            )
+        else:
+            features["smart_limit"] = _feature_entry("smart_limit", ORDER_UNKNOWN)
+
+        # Simple order class is supported whenever at least one base order type is supported.
+        base_statuses = [features[ot]["status"] for ot in _CAPABILITY_BASE_ORDER_TYPES]
+        if ORDER_NATIVE in base_statuses:
+            features["simple"] = _feature_entry("simple", ORDER_NATIVE)
+        elif ORDER_SIMULATED in base_statuses:
+            features["simple"] = _feature_entry("simple", ORDER_SIMULATED)
+        elif all(st == ORDER_UNSUPPORTED for st in base_statuses):
+            features["simple"] = _feature_entry("simple", ORDER_UNSUPPORTED)
+        else:
+            features["simple"] = _feature_entry("simple", ORDER_UNKNOWN)
+
+        for compound in _CAPABILITY_COMPOUND_CLASSES:
+            status, reason = _unpack(compound)
+            features[compound] = _feature_entry(compound, status, reason)
+
+        if "multileg" in declaration:
+            ml_status, ml_reason = _unpack("multileg")
+            features["multileg"] = _feature_entry("multileg", ml_status, ml_reason)
+        elif atomic_multileg_default:
+            features["multileg"] = _feature_entry("multileg", ORDER_NATIVE)
+        else:
+            features["multileg"] = _feature_entry(
+                "multileg",
+                ORDER_UNSUPPORTED,
+                f"{name} does not support atomic multi-leg order submission.",
+            )
+
+        if "multileg_bracket" in declaration:
+            mlb_status, mlb_reason = _unpack("multileg_bracket")
+            features["multileg_bracket"] = _feature_entry("multileg_bracket", mlb_status, mlb_reason)
+        else:
+            features["multileg_bracket"] = _feature_entry(
+                "multileg_bracket",
+                ORDER_UNSUPPORTED,
+                f"Multi-leg bracket orders are not supported by {name}.",
+            )
+
+        for extra in _CAPABILITY_EXTRA_FEATURES:
+            status, reason = _unpack(extra)
+            features[extra] = _feature_entry(extra, status, reason)
+
+        order_types = [ot for ot in _CAPABILITY_ORDER_TYPES if features[ot]["supportedInMode"]]
+        order_classes = [oc for oc in _CAPABILITY_ORDER_CLASSES if features[oc]["supportedInMode"]]
+        result = {
+            "orderTypes": order_types,
+            "orderClasses": order_classes,
+            "atomicMultileg": features["multileg"]["status"] == ORDER_NATIVE,
+            "features": features,
+        }
+        allowed_entry = declaration.get("advanced_entry_types")
+        if allowed_entry is not None:
+            result["advancedEntryTypes"] = sorted(str(item) for item in allowed_entry)
+        return result
+
+    @classmethod
+    def order_capabilities(cls, *, execution_mode: str = "strategy") -> dict:
+        """Return pure, JSON-serializable order capabilities derived from class declarations.
+
+        Performs zero network calls and zero broker instantiation. In ``"single_trade"``
+        mode, only broker-native (``ORDER_NATIVE``) features are reported as supported;
+        ``ORDER_SIMULATED`` features are excluded because one-shot trade executors exit
+        immediately after submission.
+        """
+        mode = str(execution_mode or "").strip().lower()
+        if mode not in ("strategy", "single_trade"):
+            raise ValueError(f"Unsupported execution_mode {execution_mode!r}; expected 'strategy' or 'single_trade'")
+
+        atomic_multileg_default = getattr(cls, "_submit_orders", None) is not getattr(Broker, "_submit_orders", None)
+        base_declaration = dict(cls.ORDER_SUPPORT or {})
+        base = cls._build_capabilities_from_declaration(
+            base_declaration,
+            execution_mode=mode,
+            atomic_multileg_default=atomic_multileg_default,
+        )
+
+        by_asset: dict[str, dict] = {}
+        for asset_key, overrides in (cls.ORDER_SUPPORT_BY_ASSET or {}).items():
+            if not isinstance(overrides, dict):
+                continue
+            merged = dict(base_declaration)
+            merged.update(overrides)
+            by_asset[str(asset_key).lower()] = cls._build_capabilities_from_declaration(
+                merged,
+                execution_mode=mode,
+                atomic_multileg_default=atomic_multileg_default,
+            )
+
+        payload = {
+            "broker": cls.__name__,
+            "executionMode": mode,
+            "orderTypes": base["orderTypes"],
+            "orderClasses": base["orderClasses"],
+            "atomicMultileg": base["atomicMultileg"],
+            "features": base["features"],
+            "byAsset": by_asset,
+        }
+        if "advancedEntryTypes" in base:
+            payload["advancedEntryTypes"] = base["advancedEntryTypes"]
+        return payload
 
     def supports_order(self, order=None, *, order_type=None, order_class=None, asset_type=None,
                        trailing_leg=None, stop_limit_leg=None) -> OrderSupport:
@@ -3318,6 +4002,10 @@ class Broker(ABC):
             pass
         return True
 
+    def accepts_cash_amount_order(self, order: Order) -> bool:
+        """Whether the venue can size this order in currency instead of asset units."""
+        return False
+
     def submit_order(self, order) -> Order:
         """Conform an order for an asset to broker constraints and submit it.
 
@@ -3330,7 +4018,29 @@ class Broker(ABC):
             return order
         self.resolve_option_order_intent(order)
         self._conform_order(order)
-        return self._submit_order(order)
+        if getattr(self, "IS_BACKTESTING_BROKER", False):
+            return self._submit_order(order)
+        Broker._before_order_action(self, getattr(order, "strategy", None))
+        recorder = self._speed_summary()
+        started = recorder.order_submitting()
+        try:
+            order._submit_cleanly_refused = False
+        except Exception:
+            pass
+        import datetime as _datetime
+
+        submitted_at = _datetime.datetime.now(_datetime.timezone.utc)
+        try:
+            result = self._submit_order(order)
+        except BaseException:
+            Broker._note_unresolved_submit(self, order, submitted_at,
+                                           _datetime.datetime.now(_datetime.timezone.utc))
+            raise
+        if getattr(result, "identifier", None) is None and not getattr(order, "_submit_cleanly_refused", False):
+            Broker._note_unresolved_submit(self, order, submitted_at,
+                                           _datetime.datetime.now(_datetime.timezone.utc))
+        recorder.order_submitted(getattr(result if result is not None else order, "identifier", None), started)
+        return result
 
     def resolve_option_order_intent(
         self,
@@ -3392,6 +4102,7 @@ class Broker(ABC):
             return order
 
         reserved_quantity = 0.0
+        oco_group_reserved: dict[Any, float] = {}
         active_orders = self.get_active_tracked_orders(order.strategy, order.asset)
         if additional_active_orders:
             active_orders.extend(
@@ -3418,7 +4129,23 @@ class Broker(ABC):
                 float(transaction.quantity)
                 for transaction in getattr(active_order, "transactions", [])
             )
-            reserved_quantity += max(0.0, float(active_order.quantity) - filled_quantity)
+            rem_qty = max(0.0, float(active_order.quantity) - filled_quantity)
+            # Mutually exclusive OCO / bracket exit legs (linked via dependent_order or shared
+            # parent_identifier with oco/bracket class) can only fill one leg, so reserve max(leg)
+            # per mutually exclusive group rather than double-counting both legs.
+            dep = getattr(active_order, "dependent_order", None)
+            parent_id = getattr(active_order, "parent_identifier", None)
+            order_cls = str(getattr(active_order, "order_class", "") or "").lower()
+            if dep is not None and getattr(dep, "dependent_order", None) is active_order:
+                key = ("dep", min(id(active_order), id(dep)), max(id(active_order), id(dep)))
+                oco_group_reserved[key] = max(oco_group_reserved.get(key, 0.0), rem_qty)
+            elif parent_id and order_cls in {"oco", "bracket"}:
+                key = ("parent", str(parent_id))
+                oco_group_reserved[key] = max(oco_group_reserved.get(key, 0.0), rem_qty)
+            else:
+                reserved_quantity += rem_qty
+
+        reserved_quantity += sum(oco_group_reserved.values())
 
         remaining_closable = max(0.0, abs(position_quantity) - reserved_quantity)
         requested_quantity = float(order.quantity)
@@ -3435,6 +4162,9 @@ class Broker(ABC):
 
     def submit_orders(self, orders, **kwargs) -> Union[Order, list[Order]]:
         """Submit orders"""
+        if not getattr(self, "IS_BACKTESTING_BROKER", False):
+            first = next((o for o in orders if o is not None), None)
+            Broker._before_order_action(self, getattr(first, "strategy", None))
         resolved_orders = []
         for order in orders:
             if order is None:
@@ -3493,13 +4223,47 @@ class Broker(ABC):
             order.wait_to_be_closed()
 
     def cancel_orders(self, orders):
-        """cancel orders"""
+        """Cancel multiple orders concurrently, preserving cancellation of all
+        remaining orders if one fails and surfacing any errors afterward."""
         from concurrent.futures import ThreadPoolExecutor
 
+        order_list = list(orders or ())
+        if not order_list:
+            return []
+
+        errors = []
+        results = []
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-            tasks = []
-            for order in orders:
-                tasks.append(executor.submit(self.cancel_order, order))
+            tasks = [(order, executor.submit(self.cancel_order, order)) for order in order_list]
+            for order, future in tasks:
+                try:
+                    results.append(future.result())
+                except Exception as exc:
+                    order_id = (
+                        getattr(order, "identifier", None)
+                        or getattr(order, "id", None)
+                        or getattr(order, "order_id", None)
+                    )
+                    self.logger.error(
+                        "Failed to cancel order %s during cancel_orders: %s",
+                        order_id,
+                        exc,
+                    )
+                    errors.append((order_id, exc))
+
+        if errors:
+            if len(errors) == 1:
+                raise errors[0][1]
+            summary = "; ".join(f"{oid}: {exc}" for oid, exc in errors)
+            first_exc = errors[0][1]
+            if any(isinstance(exc, LumibotBrokerAPIError) for _, exc in errors):
+                raise LumibotBrokerAPIError(
+                    f"Failed to cancel {len(errors)} of {len(order_list)} orders: {summary}"
+                ) from first_exc
+            raise RuntimeError(
+                f"Failed to cancel {len(errors)} of {len(order_list)} orders: {summary}"
+            ) from first_exc
+        return results
 
     def cancel_open_orders(self, strategy, orders: list[Order] | None = None):
         """Cancel all open orders for a given strategy.
@@ -3623,9 +4387,14 @@ class Broker(ABC):
             The sell order submitted to close the position, or None if no open position exists
             or the position quantity is zero.
         """
-        fraction_value = float(fraction)
-        if not 0 < fraction_value <= 1:
-            raise ValueError("fraction must be greater than 0 and no more than 1")
+        if isinstance(fraction, Decimal):
+            if not (fraction.is_finite() and Decimal("0") < fraction <= Decimal("1")):
+                raise ValueError("fraction must be greater than 0 and no more than 1")
+            fraction_value = float(fraction)
+        else:
+            fraction_value = float(fraction)
+            if not 0 < fraction_value <= 1:
+                raise ValueError("fraction must be greater than 0 and no more than 1")
 
         selectors = {key: value for key, value in (("position_side", position_side), ("position_id", position_id))
                      if value is not None}
@@ -3658,7 +4427,11 @@ class Broker(ABC):
                 )
                 return None
             if fraction != 1.00:
-                order.quantity = order.quantity * fraction_value
+                if isinstance(order.quantity, Decimal):
+                    multiplier = fraction if isinstance(fraction, Decimal) else Decimal(str(fraction_value))
+                    order.quantity = order.quantity * multiplier
+                else:
+                    order.quantity = order.quantity * fraction_value
             order_id = getattr(order, "identifier", None) or getattr(order, "id", None) or getattr(order, "order_id", None)
             self.logger.info(
                 "close_position(strategy=%s) submitting order %s qty=%s side=%s type=%s",
@@ -3977,6 +4750,13 @@ class Broker(ABC):
         # can emit hundreds of thousands of events, so minimize per-call overhead in the common
         # backtesting path.
         is_backtesting = getattr(self, "IS_BACKTESTING_BROKER", False)
+        if not is_backtesting:
+            self._order_activity_epoch = getattr(self, "_order_activity_epoch", 0) + 1
+        if not is_backtesting and type_event in ("fill", "partial_fill"):
+            try:
+                self._speed_summary().fill_seen(getattr(stored_order, "identifier", None))
+            except Exception:
+                pass
         if self.logger.isEnabledFor(20):
             self.logger.info(
                 f"Processing trade event. Trade event received for {stored_order.strategy} strategy: {type_event} "
@@ -4156,6 +4936,11 @@ class Broker(ABC):
 
         asset = stored_order.asset
         price_source = getattr(stored_order, "_price_source", None)
+        contract_spec = getattr(asset, "contract_spec", None) or getattr(asset, "_resolved_contract_spec", None)
+        serialized_contract_spec = (
+            _json_dumps(contract_spec.to_dict(), sort_keys=True, separators=(",", ":"))
+            if contract_spec is not None else None
+        )
 
         if audit_enabled:
             new_row = {
@@ -4194,6 +4979,7 @@ class Broker(ABC):
             new_row["cash_event_raw_subtype"] = None
             new_row["cash_event_broker_name"] = None
             new_row["cash_event_broker_event_id"] = None
+            new_row["asset.contract_spec"] = serialized_contract_spec
         else:
             # PERF: In backtests, trade events are appended in large volumes. Avoid property
             # lookups where we can safely access the backing fields.
@@ -4231,6 +5017,7 @@ class Broker(ABC):
                 None,
                 None,
                 None,
+                serialized_contract_spec,
             )
 
         journal = getattr(stored_order, "decision_journal", None)

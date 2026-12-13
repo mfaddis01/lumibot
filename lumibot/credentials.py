@@ -58,6 +58,20 @@ def _metamask_config():
     }
 
 
+def _webull_config():
+    return {field: os.environ.get(f"WEBULL_{field}")
+            for field in ("APP_KEY", "APP_SECRET", "ACCOUNT_ID", "PAPER", "TOKEN_DIR")}
+
+
+def _webull_data_for_broker(broker):
+    if broker is not None and broker.name.lower() == "webull":
+        return broker.data_source
+
+    from .data_sources import WebullData
+
+    return WebullData(_webull_config())
+
+
 def _broker_class(name: str):
     from . import brokers
 
@@ -77,6 +91,7 @@ _BROKER_CLASS_NAMES = {
     "Polymarket",
     "MetaMask",
     "Kalshi",
+    "Webull",
 }
 
 
@@ -371,6 +386,12 @@ CACHE_REMOTE_CONFIG = {
     "s3_secret_access_key": os.environ.get("LUMIBOT_CACHE_S3_SECRET_ACCESS_KEY"),
     "s3_session_token": os.environ.get("LUMIBOT_CACHE_S3_SESSION_TOKEN"),
     "s3_version": os.environ.get("LUMIBOT_CACHE_S3_VERSION", "v1"),
+    # Optional read-only second location: reads that miss the cache above are retried here.
+    # Never written. "off" disables it without removing the settings.
+    "fallback_s3_bucket": os.environ.get("LUMIBOT_CACHE_FALLBACK_S3_BUCKET"),
+    "fallback_s3_prefix": os.environ.get("LUMIBOT_CACHE_FALLBACK_S3_PREFIX", ""),
+    "fallback_s3_version": os.environ.get("LUMIBOT_CACHE_FALLBACK_S3_VERSION"),
+    "fallback_mode": os.environ.get("LUMIBOT_CACHE_FALLBACK_MODE", "readonly"),
 }
 
 # Alpaca Configuration
@@ -699,6 +720,11 @@ def _build_default_live_credentials():
                 connect_stream=connect_stream,
                 start_orders_thread=start_orders_thread,
             )
+        elif broker_name == "webull":
+            broker = _broker_class("Webull")(
+                _webull_config(), connect_stream=connect_stream, start_orders_thread=start_orders_thread
+            )
+            data_source = broker.data_source
         elif broker_name == "tradier":
             broker = _broker_class("Tradier")(TRADIER_CONFIG, connect_stream=connect_stream)
         elif broker_name in ("ccxt", "coinbase"):
@@ -859,6 +885,8 @@ def _build_default_live_credentials():
             if data_name == "alpaca":
                 from .data_sources import AlpacaData
                 data_source = AlpacaData(ALPACA_CONFIG)
+            elif data_name == "webull":
+                data_source = _webull_data_for_broker(broker)
             elif data_name == "tradier":
                 from .data_sources import TradierData
                 data_source = TradierData(TRADIER_CONFIG)
@@ -951,7 +979,16 @@ def _build_default_live_credentials():
             elif _is_generic_ccxt_name(data_source_name):
                 data_source = _generic_ccxt_data_source(data_source_name)
             else:
-                colored_message = _colored(f"Unknown data source name: {data_source_name}. Please check your environment variables.", "red")
+                from lumibot.components.agents import botspot_hint
+
+                _unknown = (
+                    f"Unknown data source name: {data_source_name}. DATA_SOURCE picks the live data source; "
+                    "the supported names are listed under each broker at https://lumibot.lumiwealth.com/brokers.html"
+                )
+                _tip = botspot_hint.data_tip_line("unknown_data_source")
+                if _tip:
+                    _unknown = f"{_unknown}\n{_tip}"
+                colored_message = _colored(_unknown, "red")
                 logger.error(colored_message)
         except ImportError as e:
             colored_message = _colored(f"Could not import data source {data_source_name}: {str(e)}", "red")
@@ -1003,6 +1040,11 @@ elif not is_backtesting or is_backtesting.lower() == "false":
                 connect_stream=connect_stream,
                 start_orders_thread=start_orders_thread,
             )
+        elif trading_broker_name.lower() == "webull":
+            broker = _broker_class("Webull")(
+                _webull_config(), connect_stream=connect_stream, start_orders_thread=start_orders_thread
+            )
+            data_source = broker.data_source
         elif trading_broker_name.lower() == "tradier":
             broker = _broker_class("Tradier")(TRADIER_CONFIG, connect_stream=connect_stream)
         elif trading_broker_name.lower() == "ccxt":
@@ -1176,6 +1218,8 @@ elif not is_backtesting or is_backtesting.lower() == "false":
             if data_source_name.lower() == "alpaca":
                 from .data_sources import AlpacaData
                 data_source = AlpacaData(ALPACA_CONFIG)
+            elif data_source_name.lower() == "webull":
+                data_source = _webull_data_for_broker(broker)
             elif data_source_name.lower() == "tradier":
                 from .data_sources import TradierData
                 data_source = TradierData(TRADIER_CONFIG)
@@ -1279,7 +1323,16 @@ elif not is_backtesting or is_backtesting.lower() == "false":
             elif _is_generic_ccxt_name(data_source_name):
                 data_source = _generic_ccxt_data_source(data_source_name)
             else:
-                colored_message = _colored(f"Unknown data source name: {data_source_name}. Please check your environment variables.", "red")
+                from lumibot.components.agents import botspot_hint
+
+                _unknown = (
+                    f"Unknown data source name: {data_source_name}. DATA_SOURCE picks the live data source; "
+                    "the supported names are listed under each broker at https://lumibot.lumiwealth.com/brokers.html"
+                )
+                _tip = botspot_hint.data_tip_line("unknown_data_source")
+                if _tip:
+                    _unknown = f"{_unknown}\n{_tip}"
+                colored_message = _colored(_unknown, "red")
                 logger.error(colored_message)
         except ImportError as e:
             colored_message = _colored(f"Could not import data source {data_source_name}: {str(e)}", "red")

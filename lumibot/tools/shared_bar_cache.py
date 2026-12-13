@@ -31,6 +31,11 @@ uncovered pieces are fetched from the provider.
   they never become bars. A marker for a range that closed less than
   ``EMPTY_RECENT`` before it was recorded is re-checked once after
   ``EMPTY_RECHECK_AFTER`` (providers backfill recent data); older ones are permanent.
+  A caller may also vouch for exact sub-ranges of one answer: ``fetch`` returns a
+  frame whose ``attrs["confirmedEmpty"]`` lists ``(start, end_exclusive)`` ranges
+  it asked for on their own and got zero rows back for. Those ranges become
+  markers even with ``coverage_from_rows`` (for example the range before a coin
+  was listed, which every request starting earlier would otherwise ask again).
 * Local files are written before the result is returned (milliseconds).
   Remote (S3) uploads run on a background thread. ``flush_shared_bar_writes``
   waits for them; it also runs at interpreter exit.
@@ -224,6 +229,20 @@ class BarSeries:
         return hashlib.sha256(json.dumps(self.identity(), sort_keys=True).encode()).hexdigest()
 
 
+def public_exchange_series(exchange_id, symbol, timestep, *, price: str | None = None) -> BarSeries:
+    """The one series of an exchange's public candles, read by charts, bots and backtests alike."""
+    return BarSeries.make(
+        "ccxt",
+        symbol,
+        timestep,
+        scope=credential_scope("ccxt", "public", exchange_id),
+        # Crypto candles are traded prices; exchanges do not re-adjust them.
+        adjusted=False,
+        exchange=exchange_id,
+        market_data="mark" if price == "mark" else "public",
+    )
+
+
 def _utc(value) -> pd.Timestamp:
     stamp = pd.Timestamp(value)
     return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
@@ -353,6 +372,21 @@ def _normalize(frame: pd.DataFrame | None) -> pd.DataFrame:
     rows.index = pd.DatetimeIndex(rows.index, freq=None, name="timestamp")
     rows.attrs = {}
     return rows
+
+
+_EMPTY_ROWS: pd.DataFrame | None = None
+
+
+def _empty_rows() -> pd.DataFrame:
+    """A new empty bar frame, equal to ``_normalize(None)``.
+
+    PERF: every partition object starts with one, and a ten-year daily universe creates
+    thousands of them; copying a template is several times cheaper than building the frame.
+    """
+    global _EMPTY_ROWS
+    if _EMPTY_ROWS is None:
+        _EMPTY_ROWS = _normalize(None)
+    return _EMPTY_ROWS.copy()
 
 
 # --------------------------------------------------------------------------- remote store
@@ -496,7 +530,7 @@ class _Partition:
     start: pd.Timestamp
     stop: pd.Timestamp
     path: Path
-    rows: pd.DataFrame = field(default_factory=lambda: _normalize(None))
+    rows: pd.DataFrame = field(default_factory=lambda: _empty_rows())
     coverage: list[tuple[pd.Timestamp, pd.Timestamp]] = field(default_factory=list)
     epoch: int = 0
     # Written by an adapter that rejects inconsistent OHLC (see ``strict_ohlcv``).
@@ -556,16 +590,15 @@ def _encode_partition(part: _Partition) -> bytes:
 def _read_partition_frame(body: bytes) -> pd.DataFrame:
     """The partition frame and its ``attrs``, as ``pd.read_parquet`` returns them, with less overhead.
 
-    A delta pick decodes about 57 small partitions; ``pd.read_parquet`` spent about 0.9 ms
-    each, mostly fixed overhead. Reading the table with pyarrow and restoring pandas' stored
-    ``attrs`` gives the same frame (pinned by a test) in about 0.7 ms. Anything unexpected
+    Using ``pq.ParquetFile(BytesIO(body)).read()`` directly skips ``ParquetDataset`` construction
+    overhead (measured 5.2s across 358 small option partitions on Fargate). Anything unexpected
     falls back to ``pd.read_parquet``.
     """
     try:
         import pyarrow.parquet as pq
 
-        table = pq.read_table(io.BytesIO(body))
-        frame = table.to_pandas()
+        table = pq.ParquetFile(io.BytesIO(body)).read()
+        frame = table.to_pandas(date_as_object=False, split_blocks=False)
         stored = (table.schema.metadata or {}).get(b"PANDAS_ATTRS")
         if stored:
             frame.attrs = json.loads(stored)
@@ -612,9 +645,30 @@ def _decode_partition(part: _Partition, body: bytes | None) -> _Partition:
     return part
 
 
+_KNOWN_LOCAL_DIRS: set[str] = set()
+_KNOWN_LOCAL_DIRS_LOCK = threading.Lock()
+
+
+def _ensure_local_dir(parent: Path) -> None:
+    key = str(parent)
+    with _KNOWN_LOCAL_DIRS_LOCK:
+        if key in _KNOWN_LOCAL_DIRS:
+            return
+    parent.mkdir(parents=True, exist_ok=True)
+    with _KNOWN_LOCAL_DIRS_LOCK:
+        if len(_KNOWN_LOCAL_DIRS) > 16_384:
+            _KNOWN_LOCAL_DIRS.clear()
+        _KNOWN_LOCAL_DIRS.add(key)
+
+
 def _write_local(path: Path, body: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    _ensure_local_dir(path.parent)
+    try:
+        fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    except FileNotFoundError:
+        # Directory may have been removed externally (e.g. test cleanup); recreate once.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(body)
@@ -659,6 +713,13 @@ def _merge_markers(first: list, second: list, coverage) -> list:
 # A remote store that fails this many jobs in a row is given up for the rest of the process.
 # Without a limit a finished backtest stayed alive for 40 minutes failing 962 queued uploads.
 UPLOAD_FAILURES_BEFORE_GIVING_UP = 10
+
+
+# How long an idle upload worker stays for more work while the process is running.
+UPLOAD_WORKER_IDLE_SECONDS = 5.0
+# How often an idle worker checks whether the process is finishing. A worker is not a daemon, so
+# the interpreter waits for it at exit: a short check keeps one-read processes from idling.
+UPLOAD_WORKER_POLL_SECONDS = 0.05
 
 
 class _Uploader:
@@ -711,14 +772,18 @@ class _Uploader:
 
     def _run(self, slot: int):
         jobs = self._queues[slot]
+        idle_since = time.monotonic()
         while True:
             try:
-                key, job = jobs.get(timeout=5)
+                key, job = jobs.get(timeout=UPLOAD_WORKER_POLL_SECONDS)
             except queue.Empty:
-                with self._lock:
-                    if jobs.empty():
-                        self._threads[slot] = None
-                        return
+                finishing = not threading.main_thread().is_alive()
+                waited_long_enough = time.monotonic() - idle_since >= UPLOAD_WORKER_IDLE_SECONDS
+                if finishing or waited_long_enough:
+                    with self._lock:
+                        if jobs.empty():
+                            self._threads[slot] = None
+                            return
                 continue
             try:
                 job(not self._remote_given_up)
@@ -752,6 +817,7 @@ class _Uploader:
                     if self._pending[key] <= 0:
                         del self._pending[key]
                     self._idle.notify_all()
+                idle_since = time.monotonic()
 
     def pending(self) -> int:
         with self._lock:
@@ -1072,20 +1138,25 @@ class _Store:
 
     # Saving ----------------------------------------------------------------
 
-    def _write_merged(self, part: _Partition) -> None:
-        """Merge ``part`` into its local file under a lock."""
+    def _write_merged(self, part: _Partition) -> tuple[_Partition, bytes]:
+        """Merge ``part`` into its local file under a lock and return ``(merged, encoded)``."""
         part.path.parent.mkdir(parents=True, exist_ok=True)
         with _path_lock(part.path):
             try:
                 current_bytes = part.path.read_bytes() if part.path.exists() else None
             except OSError:
                 current_bytes = None
-            current = _decode_partition(_Partition(part.series, part.start, part.stop, part.path), current_bytes)
-            merged = _merge_partitions(part, current)
-            _write_local(part.path, _encode_partition(merged))
+            if current_bytes is None:
+                merged = part
+            else:
+                current = _decode_partition(_Partition(part.series, part.start, part.stop, part.path), current_bytes)
+                merged = _merge_partitions(part, current)
+            encoded = _encode_partition(merged)
+            _write_local(part.path, encoded)
             with self._memory_lock:
                 self._downloaded.add(str(part.path))
             self._remember(merged, part.path.stat().st_mtime)
+            return merged, encoded
 
     def save(self, part: _Partition) -> None:
         """Keep the partition for this process now; write it (and publish it) off the caller's path.
@@ -1101,13 +1172,17 @@ class _Store:
         client, manager, path = self.client, self.manager, part.path
 
         def write_and_upload(remote_allowed: bool = True):
-            self._write_merged(part)
+            local, encoded = self._write_merged(part)
             if not remote_allowed:
                 return
-            local = _decode_partition(_Partition(part.series, part.start, part.stop, path), path.read_bytes())
-            remote = _decode_partition(
-                _Partition(part.series, part.start, part.stop, path), _remote_get(client, manager, path)
-            )
+            remote_bytes = _remote_get(client, manager, path)
+            if remote_bytes is None:
+                _remote_put(client, manager, path, encoded)
+                return
+            remote = _decode_partition(_Partition(part.series, part.start, part.stop, path), remote_bytes)
+            if remote.rows.empty and not remote.coverage and not remote.empty:
+                _remote_put(client, manager, path, encoded)
+                return
             _remote_put(client, manager, path, _encode_partition(_merge_partitions(local, remote)))
 
         _UPLOADER.submit(str(path), write_and_upload)
@@ -1179,6 +1254,18 @@ def _trim_markers(markers: list, lo, hi) -> list:
     return out
 
 
+def _confirmed_ranges(frame) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """``(start, end_exclusive)`` ranges a fetch answer vouches had zero rows (see module docstring)."""
+    if frame is None:
+        return []
+    out = []
+    for a, b in (getattr(frame, "attrs", None) or {}).get("confirmedEmpty", ()):
+        a, b = _utc(a), _utc(b)
+        if b > a:
+            out.append((a, b))
+    return out
+
+
 def _settled_cut(series: BarSeries, now: pd.Timestamp) -> pd.Timestamp:
     """Bars starting before this instant are complete (ended a margin ago)."""
     return now - series.duration - settle_margin()
@@ -1202,6 +1289,7 @@ def read_bars_many(
     now=None,
     refresh: bool = False,
     coverage_from_rows: bool = False,
+    coverage_through_rows: bool = False,
     strict_ohlcv: bool = False,
     confirmed_empty: Callable[[BarSeries], bool] | None = None,
 ) -> dict[BarSeries, pd.DataFrame]:
@@ -1213,6 +1301,9 @@ def read_bars_many(
     ``now - delay`` for delayed feeds). ``coverage_from_rows`` is for providers
     that can silently truncate the start of an answer: coverage then starts at the
     first returned bar instead of the requested start.
+    ``coverage_through_rows`` is for providers that can truncate the tail: coverage
+    then ends after the last returned bar, and overstated older coverage is repaired.
+    Leave it false for complete answers with legitimate sparse or closed-session tails.
 
     ``confirmed_empty(series)`` returning True is the caller's statement that ``fetch``
     returns only complete, successful provider answers for that series (errors, rate
@@ -1244,8 +1335,16 @@ def read_bars_many(
     overlap_checks: dict[BarSeries, bool] = {}
     for item in usable:
         item_parts = by_series[item]
+        if coverage_through_rows:
+            # Older writers could mark an unavailable tail as complete. Keep the
+            # existing rows and identity, but let the provider fill that gap now.
+            for part in item_parts:
+                row_stop = (min(part.rows.index[-1] + item.duration, _settled_cut(item, clock))
+                            if not part.rows.empty else part.start)
+                part.coverage = _union((a, min(b, row_stop)) for a, b in part.coverage)
         covered = [] if refresh else _union(
-            [c for p in item_parts for c in p.coverage] + _live_empty(item_parts, clock)
+            [c for p in item_parts for c in p.coverage]
+            + ([] if coverage_through_rows else _live_empty(item_parts, clock))
         )
         cached_rows = _rows_in(item_parts, start, end_excl)
         item_gaps = _subtract(start, end_excl, covered)
@@ -1284,6 +1383,8 @@ def read_bars_many(
         for gap in item_gaps:
             calls.setdefault(gap, []).append(item)
     fetched: dict[BarSeries, list[tuple[tuple[pd.Timestamp, pd.Timestamp], pd.DataFrame]]] = {}
+    # Ranges inside one answer that the caller asked for on their own and got zero rows for.
+    vouched_empty: dict[tuple, list[tuple[pd.Timestamp, pd.Timestamp]]] = {}
     provider_ms = 0.0
     for (gap_start, gap_stop), members in sorted(calls.items(), key=lambda kv: kv[0]):
         logger.debug(
@@ -1298,7 +1399,9 @@ def read_bars_many(
         answer = fetch(members, gap_start, gap_stop) or {}
         provider_ms += (time.perf_counter() - provider_started) * 1000
         for item in members:
-            rows = _normalize(answer.get(item))
+            raw = answer.get(item)
+            vouched_empty[(item, gap_start, gap_stop)] = _confirmed_ranges(raw)
+            rows = _normalize(raw)
             valid = validate_rows(rows) if strict_ohlcv else structurally_valid(rows)
             rows = rows[(rows.index >= gap_start) & (rows.index < gap_stop)]
             if not valid:
@@ -1328,7 +1431,9 @@ def read_bars_many(
         answer = fetch(restarted, start, end_excl) or {}
         provider_ms += (time.perf_counter() - provider_started) * 1000
         for item in restarted:
-            rows = _normalize(answer.get(item))
+            raw = answer.get(item)
+            vouched_empty[(item, start, end_excl)] = _confirmed_ranges(raw)
+            rows = _normalize(raw)
             valid = validate_rows(rows) if strict_ohlcv else structurally_valid(rows)
             rows = rows[(rows.index >= start) & (rows.index < end_excl)]
             if not valid:
@@ -1343,10 +1448,27 @@ def read_bars_many(
         item_parts = by_series[item]
         cut = _settled_cut(item, clock)
         empty_cut = clock - item.duration - EMPTY_SETTLE
-        vouched = (confirmed_empty is not None and not coverage_from_rows and item not in restarted
+        vouched = (confirmed_empty is not None and not coverage_from_rows and not coverage_through_rows
+                   and item not in restarted
                    and bool(confirmed_empty(item)))
         changed = set()
         for (gap_start, gap_stop), rows in fetched.get(item, []):
+            for a, b in vouched_empty.get((item, gap_start, gap_stop), ()):
+                lo_all, hi_all = max(a, gap_start), min(b, gap_stop, empty_cut)
+                if not rows.empty:
+                    # Never let a marker hide a bar the same answer returned.
+                    inside = rows.index[(rows.index >= lo_all) & (rows.index < hi_all)]
+                    if len(inside):
+                        hi_all = min(hi_all, inside[0])
+                for part in item_parts:
+                    lo, hi = max(lo_all, part.start), min(hi_all, part.stop)
+                    if hi <= lo:
+                        continue
+                    part.empty = _trim_markers(part.empty, lo, hi) + [{
+                        "start": lo, "endExclusive": hi, "recordedAt": clock, "provider": item.provider,
+                        "symbol": item.symbol, "timestep": item.timestep, "reason": EMPTY_REASON,
+                    }]
+                    changed.add(id(part))
             if rows.empty:
                 # An empty answer is remembered only when the caller vouches for it, and only
                 # for the part of the range that closed at least EMPTY_SETTLE ago.
@@ -1365,6 +1487,8 @@ def read_bars_many(
                 continue
             cov_start = max(gap_start, rows.index[0]) if coverage_from_rows else gap_start
             cov_stop = gap_stop if gap_stop <= cut else min(gap_stop, cut)
+            if coverage_through_rows:
+                cov_stop = min(cov_stop, rows.index[-1] + item.duration)
             if cov_stop <= cov_start:
                 continue
             settled = rows[(rows.index >= cov_start) & (rows.index < cov_stop)]

@@ -7,7 +7,7 @@ import pandas as pd
 
 from lumibot.constants import LUMIBOT_DEFAULT_PYTZ as DEFAULT_PYTZ
 from lumibot.tools.candles import resample_ohlcv
-from lumibot.tools.helpers import parse_timestep_qty_and_unit, to_datetime_aware
+from lumibot.tools.helpers import parse_timestep_qty_and_unit, safe_tz_localize, to_datetime_aware
 from lumibot.tools.lumibot_logger import get_logger
 
 from .asset import Asset
@@ -59,6 +59,9 @@ except (pd._config.config.OptionError, AttributeError):
     pass
 
 
+_EPOCH_UTC = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
 def _intraday_bar_state(index_ns, i, dt, *, timestep, index_tz, cache_owner):
     """Return "closed", "forming" or None for the intraday bar at row ``i`` at time ``dt``.
 
@@ -80,12 +83,23 @@ def _intraday_bar_state(index_ns, i, dt, *, timestep, index_tz, cache_owner):
     if i < 0 or i >= n:
         return None
     try:
-        ts = pd.Timestamp(dt)
-        if ts.tzinfo is None and index_tz is not None:
-            ts = ts.tz_localize(index_tz)
-        elif ts.tzinfo is not None and index_tz is None:
-            ts = ts.tz_localize(None)
-        dt_ns = int(ts.value)
+        if isinstance(dt, pd.Timestamp):
+            if dt.tzinfo is None and index_tz is not None:
+                dt_ns = int(safe_tz_localize(dt, index_tz).value)
+            elif dt.tzinfo is not None and index_tz is None:
+                dt_ns = int(dt.tz_localize(None).value)
+            else:
+                dt_ns = int(dt.value)
+        elif isinstance(dt, datetime.datetime) and dt.tzinfo is not None and index_tz is not None:
+            delta = dt - _EPOCH_UTC
+            dt_ns = ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+        else:
+            ts = pd.Timestamp(dt)
+            if ts.tzinfo is None and index_tz is not None:
+                ts = safe_tz_localize(ts, index_tz)
+            elif ts.tzinfo is not None and index_tz is None:
+                ts = ts.tz_localize(None)
+            dt_ns = int(ts.value)
     except Exception:
         return None
     bar_start = int(index_ns[i])
@@ -341,7 +355,10 @@ class Data:
                     break
 
         if timezone is not None:
-            self.df.index = self.df.index.tz_localize(timezone)
+            try:
+                self.df.index = self.df.index.tz_localize(timezone, ambiguous="infer", nonexistent="shift_forward")
+            except Exception:
+                self.df.index = self.df.index.tz_localize(timezone, ambiguous=True, nonexistent="shift_forward")
 
         # Midnight daily indices are source-calendar labels, not intraday
         # instants. Retain that calendar for date-range comparisons without
@@ -467,7 +484,14 @@ class Data:
         df.index.name = "datetime"
         df.index = pd.to_datetime(df.index)
         if not df.index.tzinfo:
-            df.index = pd.to_datetime(df.index).tz_localize(DEFAULT_PYTZ)
+            try:
+                df.index = pd.to_datetime(df.index).tz_localize(
+                    DEFAULT_PYTZ, ambiguous="infer", nonexistent="shift_forward"
+                )
+            except Exception:
+                df.index = pd.to_datetime(df.index).tz_localize(
+                    DEFAULT_PYTZ, ambiguous=True, nonexistent="shift_forward"
+                )
         elif df.index.tzinfo != DEFAULT_PYTZ:
             df.index = df.index.tz_convert(DEFAULT_PYTZ)
         return df
@@ -1028,11 +1052,11 @@ class Data:
                 dt_cmp = dt_ts.tz_convert(bar_ts.tzinfo)
                 bar_cmp = bar_ts
             elif bar_ts.tzinfo is not None:
-                dt_cmp = dt_ts.tz_localize(bar_ts.tzinfo)
+                dt_cmp = safe_tz_localize(dt_ts, bar_ts.tzinfo)
                 bar_cmp = bar_ts
             elif dt_ts.tzinfo is not None:
                 dt_cmp = dt_ts
-                bar_cmp = bar_ts.tz_localize(dt_ts.tzinfo)
+                bar_cmp = safe_tz_localize(bar_ts, dt_ts.tzinfo)
             else:
                 dt_cmp = dt_ts
                 bar_cmp = bar_ts
@@ -1568,6 +1592,87 @@ class Data:
             df.index = df.index.rename("datetime")
         return df
 
+    # Bar sizes whose bins line up with every local midnight (time-zone offsets are whole
+    # half hours), so a bin's position does not depend on where a request window starts.
+    _WINDOW_RESAMPLE_MINUTES = frozenset({2, 3, 5, 6, 10, 15, 30})
+
+    def _resample_minute_window(self, df, start_row, end_row, quantity, aggregation):
+        """``resample_ohlcv(df, f"{quantity}min", aggregation, dropna="any", sort=False)`` for a window
+        of this Data's minute rows, reading full bins from one resample of the whole series.
+
+        Why: a strategy asking for N-minute bars every N minutes moves its window every call, so
+        the window was resampled from scratch each time (a 1-month BTC 5-minute run spent most of
+        its loop there). Bins wholly inside the window are identical to the same bins of the whole
+        series; only a first bin that starts before the window is rebuilt from the window's rows.
+        The newest bin may hold rows after the window in the whole series; callers drop every bin
+        that is not complete at the window's last row, so those rows never reach a result.
+
+        Returns None (caller uses the per-window resample) when the answer could differ: bar
+        sizes that do not divide 30 minutes, an unsorted or non-datetime index, or a column that
+        is not floating point (an empty bin would change its dtype differently per window).
+        """
+        if quantity not in self._WINDOW_RESAMPLE_MINUTES or df is None or df.empty:
+            return None
+        source = self._get_bars_source_frame()
+        index = source.index
+        if not isinstance(index, pd.DatetimeIndex) or not self._index_is_unique:
+            return None
+        if end_row > len(index) or start_row < 0 or start_row >= end_row:
+            return None
+        if any(column not in source.columns or source[column].dtype.kind != "f" for column in aggregation):
+            return None
+
+        key = (quantity, tuple(aggregation.items()), id(source), len(index))
+        cached = getattr(self, "_window_resample_cache", None)
+        if cached is None or cached[0] != key:
+            if not index.is_monotonic_increasing:
+                self._window_resample_cache = (key, None, None, None, None, None)
+                return None
+            freq_ns = quantity * 60 * 1_000_000_000
+            stamps = index.asi8
+            labels = stamps - (stamps % freq_ns)
+            whole = source[list(aggregation)].resample(f"{quantity}min", label="left", closed="left").agg(aggregation)
+            # PERF: the window's dropna ran on every call (about half of this method's time).
+            # Keep the bins without a missing value once, with their positions in ``whole``; a
+            # window that starts on a bin boundary is then a copied slice of them (same rows).
+            valid = whole[list(aggregation)].notna().all(axis=1).to_numpy()
+            clean = whole[list(aggregation)][valid]
+            cached = (key, labels, whole, whole.index.asi8, clean, np.flatnonzero(valid))
+            self._window_resample_cache = cached
+        _, labels, whole, whole_stamps, clean, clean_positions = cached
+        if labels is None:
+            return None
+
+        first_label = labels[start_row]
+        last_label = labels[end_row - 1]
+        first_pos = int(np.searchsorted(whole_stamps, first_label))
+        last_pos = int(np.searchsorted(whole_stamps, last_label))
+        if (
+            first_pos >= len(whole_stamps)
+            or whole_stamps[first_pos] != first_label
+            or last_pos >= len(whole_stamps)
+            or whole_stamps[last_pos] != last_label
+        ):
+            return None
+
+        starts_inside_bin = start_row > 0 and labels[start_row - 1] == first_label
+        if starts_inside_bin:
+            in_first = int(np.searchsorted(labels[start_row:end_row], first_label, side="right"))
+            head = df.iloc[:in_first][list(aggregation)].resample(
+                f"{quantity}min", label="left", closed="left"
+            ).agg(aggregation)
+            body = whole.iloc[first_pos + 1:last_pos + 1]
+            out = pd.concat([head, body]) if len(body) else head
+        else:
+            lo = int(np.searchsorted(clean_positions, first_pos, side="left"))
+            hi = int(np.searchsorted(clean_positions, last_pos, side="right"))
+            if hi - lo == last_pos - first_pos + 1:
+                # Nothing to drop: dropna returned a copy of the slice, index frequency kept.
+                return whole.iloc[first_pos:last_pos + 1][list(aggregation)].copy()
+            return clean.iloc[lo:hi].copy()
+        out = out[list(aggregation)]
+        return out.dropna()
+
     def get_bars(self, dt, length=1, timestep=MIN_TIMESTEP, timeshift=0):
         """Returns a dataframe of the data.
 
@@ -1815,7 +1920,7 @@ class Data:
             timeshift=timeshift,
             _strict_request_timestep=strict_request_timestep,
         )
-        df, _, _, _ = self._get_bars_frame_window(dt, length=length, timeshift=timeshift)
+        df, start_row, end_row, _ = self._get_bars_frame_window(dt, length=length, timeshift=timeshift)
         if df is None:
             return None
 
@@ -1823,9 +1928,13 @@ class Data:
             agg_column_map["dividend"] = "sum"
         if "stock_splits" in df.columns:
             agg_column_map["stock_splits"] = "max"
-        # Shared candle builder, same pandas call as before. Drop any rows that have NaN values
-        # (this can happen if the data is not complete, eg. weekends).
-        df_result = resample_ohlcv(df, f"{quantity}{unit}", aggregation=agg_column_map, dropna="any", sort=False)
+        df_result = None
+        if unit == "min" and self.timestep == "minute":
+            df_result = self._resample_minute_window(df, start_row, end_row, int(quantity), agg_column_map)
+        if df_result is None:
+            # Shared candle builder, same pandas call as before. Drop any rows that have NaN values
+            # (this can happen if the data is not complete, eg. weekends).
+            df_result = resample_ohlcv(df, f"{quantity}{unit}", aggregation=agg_column_map, dropna="any", sort=False)
 
         if timestep in {"minute", "hour"} and self.timestep in {"minute", "hour"}:
             base_delta = datetime.timedelta(minutes=1) if self.timestep == "minute" else datetime.timedelta(hours=1)

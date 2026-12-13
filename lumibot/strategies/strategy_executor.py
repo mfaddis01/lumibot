@@ -1,11 +1,12 @@
 import re
+from lumibot.tools.shared_market_calendars import get_market_calendar
 import math
 import os
 import time
 from contextlib import contextmanager
 from functools import wraps
 from queue import Empty, Queue
-from threading import Event, Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread, current_thread
 
 from lumibot._lazy_imports import LazyLogger, LazyModule, lazy_class
 
@@ -168,6 +169,8 @@ class StrategyExecutor(Thread):
         self.priority_queue = Queue()
         self._event_drain_lock = RLock()
         self._smart_limit_lock = RLock()
+        self._graceful_exit_lock = RLock()
+        self._exiting = False
         self._smart_limit_pending_replacements = {}
         self._live_iteration_callbacks_ready = False
 
@@ -476,7 +479,7 @@ class StrategyExecutor(Thread):
                 self._market_type_cache[market_name] = True
                 return True
 
-            cal = mcal.get_calendar(market_name)
+            cal = get_market_calendar(market_name, mcal.get_calendar)
 
             # Sample ~1.5 weeks so we can observe weekend gaps as well as daily spans.
             reference_day = pd.Timestamp('2025-01-13', tz='UTC')  # Monday
@@ -645,9 +648,19 @@ class StrategyExecutor(Thread):
         if self.broker.IS_BACKTESTING_BROKER:
             return
 
+        # Nothing can have changed at the broker since the last good order-list and
+        # account read (see Broker.idle_read_skip_age for the safety rules): skip both.
+        idle_age = self.broker.idle_read_skip_age(self.strategy) if hasattr(self.broker, "idle_read_skip_age") else None
+        if idle_age is not None:
+            self.strategy.logger.debug(f"[IdleRead] order list and account served from reads {idle_age:.1f} s old")
+            return
+
         # Ensure that the orders are submitted to the broker before auditing.
-        orders_queue_len = 1
+        # Short sleeps: a tight spin here holds the GIL and slows the order and
+        # fill threads it is waiting for (seen as a ~0.7 s pause after a live fill).
+        orders_queue_len = len(self.broker._orders_queue.queue)
         while orders_queue_len > 0:
+            time.sleep(0.002)
             orders_queue_len = len(self.broker._orders_queue.queue)
 
         # Traps all new trade/order notifications to list broker._held_trades
@@ -1494,6 +1507,32 @@ class StrategyExecutor(Thread):
     @lifecycle_method
     @trace_stats
     def _on_trading_iteration(self):
+        # The flag says "the user's iteration is running". Ticks that only count toward
+        # a longer sleeptime, and market-closed ticks, return early and must not leave
+        # it set (it gates the wake after a fill and the queue poll interval).
+        try:
+            return self._on_trading_iteration_body()
+        finally:
+            self._in_trading_iteration = False
+
+    def _prefetch_live_quotes(self):
+        """Live: let each data source fetch the quotes asked for recently in one request."""
+        if self.broker.IS_BACKTESTING_BROKER:
+            return
+        sources = {}
+        for source in (getattr(self.broker, "data_source", None), getattr(self.broker, "option_source", None)):
+            if source is not None:
+                sources[id(source)] = source
+        for source in sources.values():
+            prefetch = getattr(source, "prefetch_quotes", None)
+            if not callable(prefetch):
+                continue
+            try:
+                prefetch()
+            except Exception as exc:
+                self.strategy.logger.warning(f"Quote prefetch failed; quotes are asked for one by one: {exc}")
+
+    def _on_trading_iteration_body(self):
         self._in_trading_iteration = True
 
         # If we are running live, we need to check if it's time to execute the trading iteration.
@@ -1541,6 +1580,7 @@ class StrategyExecutor(Thread):
                 color="green",
             )
         on_trading_iteration = self._on_trading_iteration_callable
+        self._prefetch_live_quotes()
 
         # Time-consuming
         try:
@@ -1573,6 +1613,12 @@ class StrategyExecutor(Thread):
             if not self.broker.IS_BACKTESTING_BROKER:
                 try:
                     self.broker._get_order_health().iteration(runtime)
+                except Exception:
+                    pass
+                try:
+                    recorder = self.broker._speed_summary()
+                    recorder.iteration(runtime)
+                    recorder.maybe_emit(self.strategy.logger)
                 except Exception:
                     pass
 
@@ -1634,7 +1680,22 @@ class StrategyExecutor(Thread):
                 self.exception = e
                 raise
 
-            self._on_bot_crash(e)
+            # Hold _graceful_exit_lock across crash handling + gracefully_exit so
+            # StrategyExecutor.run() never returns before on_bot_crash, broker
+            # disconnect, and self.vars backup finish on this worker thread.
+            exit_lock = getattr(self, "_graceful_exit_lock", None)
+            if exit_lock is not None:
+                exit_lock.acquire()
+            try:
+                self._exiting = True
+                self.exception = e
+                self._on_bot_crash(e)
+            finally:
+                stop_event = getattr(self, "stop_event", None)
+                if stop_event is not None:
+                    stop_event.set()
+                if exit_lock is not None:
+                    exit_lock.release()
 
     @lifecycle_method
     @trace_stats
@@ -1662,6 +1723,11 @@ class StrategyExecutor(Thread):
         """Use this lifecycle event to execute code
         when an exception is raised and the bot crashes"""
         self.strategy.log_message("Executing the on_bot_crash event method")
+        if not self.broker.IS_BACKTESTING_BROKER:
+            # One tip per run, live only; never raises.
+            from lumibot.components.agents import botspot_hint
+
+            botspot_hint.show_bot_crash_tip(self.strategy.logger)
         self.strategy.on_bot_crash(error)
 
         self.gracefully_exit()
@@ -1684,41 +1750,57 @@ class StrategyExecutor(Thread):
 
 
     def gracefully_exit(self):
-        # Shutdown APScheduler FIRST to prevent infinite error loops during exit
-        if hasattr(self, 'scheduler') and self.scheduler is not None:
-            try:
-                if self.scheduler.running:
-                    # Remove all jobs first to prevent new scheduling
-                    self.scheduler.remove_all_jobs()
-                    # APScheduler holds its jobs lock while shutting down executors.
-                    # A running iteration can need that lock to read its next run.
-                    # Stop dispatch first, then join our workers outside scheduler locks.
-                    self.scheduler.shutdown(wait=False)
-                job_executor = getattr(self, "_scheduler_job_executor", None)
-                if job_executor is not None:
-                    job_executor.shutdown(wait=True)
-                    self._scheduler_job_executor = None
-                # Set scheduler to None to prevent reuse
-                self.scheduler = None
-            except Exception as e:
-                # Log but don't let scheduler shutdown errors prevent graceful exit
-                print(f"Warning: Error shutting down scheduler: {e}")
-                # Force set to None even if shutdown failed
-                self.scheduler = None
-        
-        if self.broker.IS_BACKTESTING_BROKER:
-            self.strategy._dump_stats()
+        exit_lock = getattr(self, "_graceful_exit_lock", None)
+        if exit_lock is not None:
+            exit_lock.acquire()
+        try:
+            self._exiting = True
 
-        if self.strategy.broker is not None and hasattr(self.strategy.broker, '_close_connection'):
-            self.strategy.broker._close_connection()
+            # Shutdown APScheduler FIRST to prevent infinite error loops during exit
+            if hasattr(self, 'scheduler') and self.scheduler is not None:
+                try:
+                    if self.scheduler.running:
+                        # Remove all jobs first to prevent new scheduling
+                        self.scheduler.remove_all_jobs()
+                        # APScheduler holds its jobs lock while shutting down executors.
+                        # A running iteration can need that lock to read its next run.
+                        # Stop dispatch first, then join our workers outside scheduler locks.
+                        self.scheduler.shutdown(wait=False)
+                    job_executor = getattr(self, "_scheduler_job_executor", None)
+                    if job_executor is not None:
+                        pool_threads = getattr(getattr(job_executor, "_pool", None), "_threads", None)
+                        in_worker_thread = bool(pool_threads and current_thread() in pool_threads)
+                        job_executor.shutdown(wait=not in_worker_thread)
+                        self._scheduler_job_executor = None
+                    # Set scheduler to None to prevent reuse
+                    self.scheduler = None
+                except Exception as e:
+                    # Log but don't let scheduler shutdown errors prevent graceful exit
+                    print(f"Warning: Error shutting down scheduler: {e}")
+                    # Force set to None even if shutdown failed
+                    self.scheduler = None
 
-        # Stop and cleanup check_queue thread
-        self.check_queue_stop_event.set()
-        if hasattr(self, 'check_queue_thread') and self.check_queue_thread is not None:
-            if self.check_queue_thread.is_alive():
-                self.check_queue_thread.join(timeout=5.0)
+            if self.broker.IS_BACKTESTING_BROKER:
+                self.strategy._dump_stats()
 
-        self.strategy.backup_variables_to_db()
+            if self.strategy.broker is not None and hasattr(self.strategy.broker, '_close_connection'):
+                self.strategy.broker._close_connection()
+
+            # Stop and cleanup check_queue thread
+            self.check_queue_stop_event.set()
+            if hasattr(self, 'check_queue_thread') and self.check_queue_thread is not None:
+                if self.check_queue_thread.is_alive():
+                    self.check_queue_thread.join(timeout=5.0)
+
+            self.strategy.backup_variables_to_db()
+        finally:
+            # Signal stop_event AFTER broker disconnect & variable backup finish so
+            # StrategyExecutor.run() never exits before graceful cleanup completes.
+            stop_event = getattr(self, "stop_event", None)
+            if stop_event is not None:
+                stop_event.set()
+            if exit_lock is not None:
+                exit_lock.release()
 
     def __del__(self):
         """Destructor to ensure scheduler is shut down when executor is garbage collected"""
@@ -1740,11 +1822,22 @@ class StrategyExecutor(Thread):
             return
         self.strategy.on_new_order(order)
 
+    def _persist_variables_after_order_event(self):
+        if self.broker.IS_BACKTESTING_BROKER:
+            return
+        backup = getattr(self.strategy, "backup_variables_to_db", None)
+        if callable(backup):
+            try:
+                backup()
+            except Exception:
+                self.strategy.logger.error("Error backing up variables after order callback", exc_info=True)
+
     @event_method
     def _on_canceled_order(self, order):
         if not self._owns_order_event(order):
             return
         self.strategy.on_canceled_order(order)
+        self._persist_variables_after_order_event()
 
     def _owns_order_event(self, order):
         owned = self.broker.IS_BACKTESTING_BROKER or self.broker.order_belongs_to_local_strategy(
@@ -1754,13 +1847,64 @@ class StrategyExecutor(Thread):
             self.broker._record_foreign_callback()
         return owned
 
+    def _record_fill_callback_time(self, started):
+        if self.broker.IS_BACKTESTING_BROKER:
+            return
+        try:
+            recorder = self.broker._speed_summary()
+            recorder.fill_callback(started, time.monotonic())
+            recorder.maybe_emit(self.strategy.logger)
+        except Exception:
+            pass
+
+    def _wake_iteration_after_fill(self, partial: bool = False):
+        """Run the next live trading iteration now instead of at its next scheduled tick.
+
+        Opt-in (``wake_iteration_on_fill = True`` on the strategy class): a strategy that
+        acts on a fill in its next iteration (send the hedge, start the next trade)
+        should not wait out the rest of its sleeptime. Off by default because a strategy
+        that places its order in every iteration (daily, DCA) would place it again.
+        Partial fills wake only with ``wake_iteration_on_partial_fill = True``. Only when
+        no iteration is running; at most one wake per fill burst. Backtests never wake.
+        """
+        if self.broker.IS_BACKTESTING_BROKER or not getattr(self.strategy, "wake_iteration_on_fill", False):
+            return
+        if partial and not getattr(self.strategy, "wake_iteration_on_partial_fill", False):
+            return
+        if getattr(self, "_in_trading_iteration", False) or self._is_running_once():
+            return
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is None or not getattr(scheduler, "running", False):
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_fill_wake", -1e9) < 0.25:
+            return
+        self._last_fill_wake = now
+        try:
+            job = scheduler.get_job("OTIM", jobstore="On_Trading_Iteration")
+            if job is None:
+                return
+            # The iteration counts cron ticks; make the woken tick an executing one.
+            self.cron_count = max(int(self.cron_count_target or 1) - 1, 0)
+            job.modify(next_run_time=datetime.now().astimezone())
+            self.strategy.logger.debug("Next trading iteration moved to now after a fill")
+        except Exception as exc:
+            self.strategy.logger.debug(f"Could not wake the trading iteration after a fill: {exc}")
+
+    def _is_running_once(self):
+        return bool(getattr(self, "_run_once_requested", False))
+
     @event_method
     def _on_partially_filled_order(self, position, order, price, quantity, multiplier):
         if not self._owns_order_event(order):
             return
         if not self.broker.IS_BACKTESTING_BROKER:
             self.broker._record_fill_callback_entry()
+        callback_started = time.monotonic()
         self.strategy.on_partially_filled_order(position, order, price, quantity, multiplier)
+        self._persist_variables_after_order_event()
+        self._record_fill_callback_time(callback_started)
+        self._wake_iteration_after_fill(partial=True)
 
     @event_method
     def _on_filled_order(self, position, order, price, quantity, multiplier):
@@ -1780,7 +1924,11 @@ class StrategyExecutor(Thread):
 
         if not self.broker.IS_BACKTESTING_BROKER:
             self.broker._record_fill_callback_entry()
+        callback_started = time.monotonic()
         self.strategy.on_filled_order(position, order, price, quantity, multiplier)
+        self._persist_variables_after_order_event()
+        self._record_fill_callback_time(callback_started)
+        self._wake_iteration_after_fill()
 
         # PERF: In backtesting we never send Discord notifications (`Strategy.send_discord_message`
         # hard-returns), but building the formatted message is still non-trivial work and can
@@ -1853,6 +2001,7 @@ class StrategyExecutor(Thread):
                     self.strategy.on_error_order(order)
                 except Exception:
                     self.strategy.logger.error("Error in on_error_order handler", exc_info=True)
+            self._persist_variables_after_order_event()
         else:
             # no user handler defined—just log the error
             self.strategy.logger.error(f"Unhandled order error: {order}, error: {error}")
@@ -2281,7 +2430,14 @@ class StrategyExecutor(Thread):
             self.lifecycle_last_date['before_market_opens'] = current_date
 
     def _ensure_progress_inside_open_session(self, time_to_close):
-        """Advance the broker clock if we're stuck while the market is open."""
+        """Advance a simulated broker clock if it is stuck while the market is open.
+
+        Live brokers run on the wall clock and have no clock to move.
+        """
+        if not getattr(self.broker, "IS_BACKTESTING_BROKER", False) or not callable(
+            getattr(self.broker, "_update_datetime", None)
+        ):
+            return time_to_close
         if self.broker.is_market_open() and (time_to_close is None or time_to_close <= 0):
             self.strategy.logger.debug(
                 "Broker clock stalled with market open; nudging forward by one second."
@@ -2455,7 +2611,7 @@ class StrategyExecutor(Thread):
 
                 # Get the current jobs from the scheduler (may be None if gracefully exited previously)
                 if self.scheduler is None:
-                    if not self.should_continue:
+                    if not self.should_continue or getattr(self, "_exiting", False) or self.exception is not None:
                         break
                     self.strategy.log_message("⚠️ Scheduler is None, attempting to recreate", color="yellow")
                     # Attempt to re-create and start the scheduler
@@ -2476,7 +2632,22 @@ class StrategyExecutor(Thread):
                 # Handle LifeCycle methods
                 self._handle_lifecycle_methods()
 
-                time.sleep(1)  # Sleep to save CPU
+                self.stop_event.wait(1)  # Interruptible sleep to save CPU
+
+            # If the live loop exited because the strategy stopped, crashed (gracefully_exit),
+            # or the broker signaled shutdown, wait for any in-flight graceful cleanup to finish
+            # and return immediately instead of falling into await_market_to_close().
+            if (
+                not self.should_continue
+                or not self.broker.should_continue()
+                or getattr(self, "_exiting", False)
+                or self.exception is not None
+            ):
+                exit_lock = getattr(self, "_graceful_exit_lock", None)
+                if exit_lock is not None:
+                    with exit_lock:
+                        pass
+                return
 
         #####
         # The main loop for backtesting if strategy is 24 hours
@@ -2527,11 +2698,14 @@ class StrategyExecutor(Thread):
         self._after_market_closes()
 
     def get_next_ap_scheduler_run_time(self):
-        # Check if scheduler object exists.
+        # Fast-path before importing apscheduler: backtests never create a scheduler, and
+        # importing apscheduler eagerly scans all importlib.metadata entry_points (~1-3s).
+        scheduler = self.scheduler
+        if scheduler is None:
+            return None
         from apscheduler.schedulers.background import BackgroundScheduler
 
-        scheduler = self.scheduler
-        if scheduler is None or not isinstance(scheduler, BackgroundScheduler):
+        if not isinstance(scheduler, BackgroundScheduler):
             return None
 
         # Get the current jobs from the scheduler.
@@ -2768,40 +2942,70 @@ class StrategyExecutor(Thread):
             market_name = getattr(self.broker, "market", None)
             is_continuous_market = market_name and self._is_continuous_market(market_name)
 
-            while self.broker.should_continue() and self.should_continue:
-                try:
-                    self._run_trading_session()
+            from contextlib import ExitStack
+            from lumibot.backtesting.market_input_evidence import market_input_deferred_commits
 
-                except Exception as e:
-                    # The bot crashed so log the error, call the on_bot_crash method, and continue
-                    self.strategy.logger.error(e)
-                    self.strategy.logger.error(_format_exc())
+            with ExitStack() as _evidence_stack:
+                if self.strategy.is_backtesting:
+                    _seen_sources = set()
+                    for _src in (
+                        getattr(self.broker, "data_source", None),
+                        getattr(self.broker, "option_source", None),
+                    ):
+                        if _src is not None and id(_src) not in _seen_sources:
+                            _seen_sources.add(id(_src))
+                            _evidence_stack.enter_context(market_input_deferred_commits(_src))
+
+                while self.broker.should_continue() and self.should_continue:
                     try:
-                        self._on_bot_crash(e)
-                    except Exception as e1:
-                        self.strategy.logger.error(e1)
+                        self._run_trading_session()
+
+                    except Exception as e:
+                        # The bot crashed so log the error, call the on_bot_crash method, and continue
+                        self.strategy.logger.error(e)
                         self.strategy.logger.error(_format_exc())
+                        try:
+                            self._on_bot_crash(e)
+                        except Exception as e1:
+                            self.strategy.logger.error(e1)
+                            self.strategy.logger.error(_format_exc())
 
-                    # In BackTesting, we want to stop the bot if it crashes so there isn't an infinite loop
-                    if self.strategy.is_backtesting:
-                        raise e  # Re-raise original exception to preserve error message for tests
+                        # In BackTesting, we want to stop the bot if it crashes so there isn't an infinite loop
+                        if self.strategy.is_backtesting:
+                            raise e  # Re-raise original exception to preserve error message for tests
 
-                # Different logic for continuous vs non-continuous markets
-                if self._is_pandas_daily_data_source():
-                    # Pandas daily backtests advance via ``_process_pandas_daily_data`` (date-index driven),
-                    # so we must NOT also advance via the exchange trading calendar.
-                    if hasattr(self, "stop_event") and self.stop_event.is_set():
+                    # Different logic for continuous vs non-continuous markets
+                    if (
+                        not self.should_continue
+                        or not self.broker.should_continue()
+                        or getattr(self, "_exiting", False)
+                    ):
                         break
-                    continue
-                if is_continuous_market:
-                    # For continuous markets (24/7, futures), _run_trading_session handles the entire backtest
-                    # No need to call _strategy_sleep or continue the loop - we're done
-                    break
-                else:
-                    # For non-continuous markets (stocks), advance to next trading day
-                    if not self._advance_to_next_trading_day():
-                        # Can't advance to next day (end of backtest period)
+                    if not self.strategy.is_backtesting and self.exception is not None:
                         break
+                    if self._is_pandas_daily_data_source():
+                        # Pandas daily backtests advance via ``_process_pandas_daily_data`` (date-index driven),
+                        # so we must NOT also advance via the exchange trading calendar.
+                        if hasattr(self, "stop_event") and self.stop_event.is_set():
+                            break
+                        continue
+                    if is_continuous_market:
+                        # For continuous markets (24/7, futures), _run_trading_session handles the entire backtest
+                        # No need to call _strategy_sleep or continue the loop - we're done
+                        break
+                    else:
+                        # For non-continuous markets (stocks), advance to next trading day
+                        if not self._advance_to_next_trading_day():
+                            # Can't advance to next day (end of backtest period)
+                            break
+            exit_lock = getattr(self, "_graceful_exit_lock", None)
+            if exit_lock is not None:
+                with exit_lock:
+                    pass
+            if not self.strategy.is_backtesting and self.exception is not None:
+                self.result = self.strategy._analysis if hasattr(self.strategy, "_analysis") else {}
+                return False
+
             try:
                 # In backtesting we sometimes use ``stop_event`` as an internal sentinel to end the
                 # simulation loop (e.g., the pure Pandas daily fast-path sets it when the data index

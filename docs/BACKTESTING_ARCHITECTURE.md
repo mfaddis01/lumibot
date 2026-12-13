@@ -25,6 +25,45 @@ normalizes aware endpoints to UTC before building exchange requests or slicing.
 Its legacy naive endpoints retain their UTC meaning. Neither repair changes
 candle-open versus candle-completion semantics.
 
+### Native CCXT perpetual routing
+
+`_CcxtRoutingAdapter` resolves the requested provider contract before fetching
+candles. Its contract, funding and mark hooks delegate to `CcxtCacheDB`, the same
+owner used by `CcxtBacktestingData`; it does not create a second provider client
+implementation or convert perpetuals into spot instruments. The existing Phemex
+compatibility helper owns bounded history, scaled price parsing and metadata-named
+mark requests. Funding's existing V2 compatibility is shared rather than copied.
+The existing ``run_backtest(exchange_id=...)`` keyword survives an environment
+override selecting automatic ``public`` routes. The router resolves it as a CCXT
+venue for public crypto requests; an explicit provider map still wins and absent
+hints retain the existing defaults. No new Asset identity field is introduced.
+
+`PerpetualDataUnavailable` scopes its explanation to the selected source. Binance
+USD-M rejection does not imply that native inverse history is unavailable from
+all venues. The diagnostic names the existing automatic-public `exchange_id`
+selection path and explicit-provider-map precedence without changing either.
+Its reason, source, original symbol, alternatives and optional request-tail
+payload stay intact; it neither promises venue coverage nor substitutes contracts.
+
+Trade bars retain their existing shared `BarSeries` identity. Mark bars use that
+same store with a distinct data kind; public metadata and sparse monthly funding
+events reuse `BacktestCacheManager` and `ParquetSeriesCache`. Keys describe only
+exchange, full instrument identity, data kind and time. Settlement suffixes and
+different exchanges cannot collide; no account, user or strategy enters a key.
+Funding query coverage is limited to successful provider answers and actual time.
+An empty or failed answer does not establish fabricated zero-rate settlements.
+The routed adapter prefetches the run's funding window through that owner, then
+filters each requested event interval before returning rows. Both direct and
+routed sources expose the same observed funding bounds to the existing engine's
+partial-history disclosures; prefetch does not charge a future settlement early.
+
+At an exact funding minute, a historical mark uses that minute's opening value,
+not its future closing value. Missing marks stay unavailable rather than being
+reported as exact stale or traded prices. Current market metadata has a one-hour
+cache lifetime and is not historical contract-specification evidence. The normal
+cache warmer can invoke the same cache owner's metadata, trade, mark and funding
+operations independently; SDK code creates no scheduler or recurring job.
+
 The adapter audit also checked Alpaca (SDK aware index), Tradier (local wall
 times and date-only sessions), IBKR socket (UTC seconds intraday; local daily
 session labels), IBKR REST (UTC milliseconds), Bitunix (UTC milliseconds),
@@ -206,6 +245,15 @@ Single-backtest execution is intentionally **serial**.
   2. process pending orders / fills
   3. advance the simulated clock
 - This ordering is correctness-critical because cash, positions, OCO/bracket/multileg dependencies, option lifecycle tasks, and mark-to-market all depend on the prior state.
+
+Partial execution tracking uses the same pending snapshot for ordinary processing
+and between-run discovery: unprocessed, new and partially filled orders belonging
+to the strategy, deduplicated by object identity. A custom fill model's requested
+execution quantity is capped at the transaction ledger's remaining quantity.
+The final chunk produces a filled event, with quantity-based fees charged on that
+chunk and the order's average price weighted across all executions. Custom fill
+price hooks still opt out of between-run discovery. Native regression coverage:
+`tests/backtest/test_partial_order_continuation.py`.
 
 This has an important performance implication:
 
@@ -397,6 +445,13 @@ During backtests, portfolio value is recalculated in strategy code (not fetched 
 - Primary location: `lumibot/strategies/_strategy.py`
   - `_update_portfolio_value()` iterates tracked positions and calls `_get_price_from_source()` per asset.
   - `_get_price_from_source()` prefers a **snapshot** when the data source supports it (faster and richer than `get_last_price()`).
+
+Option legs are valued for one moment (all providers, since 4.6.76):
+- After the per-asset prices are read, `_update_portfolio_value()` asks `BacktestingBroker.option_marks_for_valuation()` which held option contracts have **no real quote or trade on the valuation bar**. Those get a model estimate for now (underlying price now, volatility implied by the contract's own last real trade); contracts with a real price on the bar keep it. This stops one leg being valued from this bar and another from hours or a day earlier.
+- Daily bars: today's bar is a real mark only once the session has closed (a day's open has no time of day). Before the open today's bar is never read.
+- Counted in `data_provenance.json` as `optionValuationMarks` (`real`, `estimated`). Valuation only: no bar, trade or fill is created.
+- Cost: one short bar lookup per held contract per valuation bar (cached per day on daily bars); the implied volatility is recomputed only when the contract prints a new trade.
+- Tests: `tests/backtest/test_option_legs_marked_at_one_time.py`.
 
 For ThetaData option backtests specifically:
 - The MTM path prefers **quote-derived mark** (mid) when bid/ask are available (broker-like option MTM).
@@ -709,8 +764,10 @@ df = df[~all_zero]
    and stay sparse. Option cache keys end in `_TRADES` so older filled files are never reused.
 3. `get_chains()` lists contracts from the Trading API (`status=inactive` plus `active`,
    paginated), for expirations from the simulated date through 90 days (or the
-   `OptionsHelper` hint). One listing is reused across simulated days; each day's chain is
-   cached in memory and as JSON in `LUMIBOT_CACHE_FOLDER/alpaca/option_chains`.
+   `OptionsHelper` hint). Contracts are cached per (underlying, expiration month) in memory
+   and as JSON in `LUMIBOT_CACHE_FOLDER/alpaca/option_chains/by_expiration_month`; each day's
+   chain is filtered from those months. A month whose expirations have all passed is shared
+   through the remote cache (key: provider, underlying, month; never a user or key).
    The listing is not point-in-time. Alpaca's contracts API has no listing or first-trade date,
    so a strike or expiration listed after the simulated date can appear in that day's chain.
    Chain membership is therefore not proof that a contract existed on that date. A
@@ -918,11 +975,23 @@ otherwise closed-interval checks can skip valid market hours on pandas 3.
     - `{"crypto":"ccxt"}` (auto-select exchange from existing env/credentials; defaults to Coinbase when no exchange credential/config is available), or
     - a supported CCXT backtesting exchange id directly, e.g. `{"crypto":"coinbase"}`.
 
-For `Asset.AssetType.CRYPTO_FUTURE`, routed backtesting fetches spot crypto history as the price source while storing bars against the original futures asset. Quote assets are preserved exactly. USDT contracts such as `BTCUSDT`, `ETHUSDT`, and `SOLUSDT` use `BTC/USDT`, `ETH/USDT`, and `SOL/USDT`; if the exact pair has no provider data, LumiBot treats that as missing data instead of silently falling back to USD.
+For `Asset.AssetType.CRYPTO_FUTURE` on a spot-proxy route, routed backtesting fetches spot crypto history as the price source while storing bars against the original futures asset. Quote assets are preserved exactly. USDT contracts such as `BTCUSDT`, `ETHUSDT`, and `SOLUSDT` use `BTC/USDT`, `ETH/USDT`, and `SOL/USDT`; if the exact pair has no provider data, LumiBot treats that as missing data instead of silently falling back to USD. Native perpetual routes described above retain the actual contract's data and terms.
 
 Spot-proxy routes have no contract terms or funding history. Since perpetual accounting (4.6.31) every order on them is rejected with "Derivative contract terms are unavailable", so such a backtest completes with zero trades. That default is intentionally unchanged.
 
 **Real perpetual route (opt-in): `{"crypto_future":"bitunix"}`.** `_BitunixPerpetualRoutingAdapter` (`uses_spot_proxy = False`) reads Bitunix public futures market data through `lumibot/tools/bitunix_market_data.py`: perpetual candles (`/kline`, shared bar cache provider `bitunix`), contract terms (`/trading_pairs`, quantities in base coin) and settled funding with its settlement mark price (`/get_funding_rate_history`). The router exposes `get_contract_spec` and `get_funding_events` only for adapters that define them, so `PerpetualAccount` charges real funding. Invariants: no spot substitution, empty or blocked answers raise `PerpetualDataUnavailable` (a `RoutingProviderError` whose message ends with a `PERPETUAL_DATA_UNAVAILABLE {json}` line: `reason`, `source`, `asset_class`, `symbol`, `alternatives`) before trading, transient empty kline pages are retried and stepped past rather than ending the series (seen mid-2026 on 1-minute history), coin-margined (inverse) symbols raise before trading because Bitunix does not publish face value or margin coin, and a USD budget is never converted into USDT collateral (the order error says to set a USDT quote asset). Tests: `tests/test_routed_bitunix_perpetuals.py` (recorded responses in `tests/fixtures/bitunix_public_perpetual_market.json`). Reachability from US cloud (2026-11-13): Bitunix, OKX, Kraken Futures, Bitget, KuCoin Futures, Deribit, Hyperliquid and Binance bulk files answer; Binance futures REST returns 451 and Bybit returns 403.
+
+Binance perpetual archive-tail failures additionally include `observed_request_tail`
+on `PerpetualDataUnavailable` and in its existing machine-readable error line.
+It records the exact simulation boundaries/timezone, fetch start including lookback,
+first/last returned candle opens, bar width and final candle end-exclusive. Its
+`scope="returned_request"` is deliberate: these observations neither establish
+global archive availability nor prove an interior gap-free interval. Other
+failure reasons omit the object. Callers can diagnose UTC/local-calendar boundary
+differences without changing dates or switching a provider. The producer does not
+choose a replacement window. Native coverage is in
+`test_unpublished_tail_reports_request_bound_bar_facts` (minute/hour) and
+`test_unpublished_tail_preserves_the_requested_timezone_and_dates`.
 
 #### Crypto daily bars (important semantics)
 

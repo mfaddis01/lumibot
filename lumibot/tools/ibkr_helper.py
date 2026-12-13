@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from lumibot.tools.shared_market_calendars import get_market_calendar
 import hashlib
 import logging
 import math
@@ -19,7 +20,7 @@ import pandas as pd
 from lumibot.constants import LUMIBOT_CACHE_FOLDER, LUMIBOT_DEFAULT_PYTZ
 from lumibot.entities import Asset
 from lumibot.tools.backtest_cache import CacheMode, get_backtest_cache
-from lumibot.tools.data_downloader_queue_client import queue_request
+from lumibot.tools.data_downloader_queue_client import DownloaderQueueTimeout, queue_request
 from lumibot.tools.ibkr_secdef import (
     IbkrFuturesExchangeAmbiguousError,
     select_futures_exchange_from_secdef_search_payload,
@@ -88,9 +89,27 @@ IBKR_GAP_RETRY_TTL_SECONDS = 24 * 60 * 60
 # Older writers mistook a successful page of only older bars for confirmed
 # tail absence. Those persisted records must remain retryable after recovery.
 IBKR_LEGACY_INFERRED_TAIL_REASON = "successful_history_response_confirmed_no_newer_bars"
+# A daily stock/index window that lies wholly before the first bar the cache holds and was
+# answered empty (usually the days before a listing) is remembered so later runs do not ask
+# again. Only windows that ended at least IBKR_EMPTY_DAILY_HEAD_MIN_AGE ago qualify, and the
+# memory expires after IBKR_EMPTY_DAILY_HEAD_TTL_SECONDS, so it can never hide a recent bar and
+# a provider that later serves older history is asked again.
+IBKR_EMPTY_DAILY_HEAD_REASON = "empty_daily_history_before_first_cached_bar"
+IBKR_EMPTY_DAILY_HEAD_TTL_SECONDS = 7 * 24 * 60 * 60
+IBKR_EMPTY_DAILY_HEAD_MIN_AGE = timedelta(days=7)
 IBKR_DAILY_GAP_REPAIR_TIMEOUT_SECONDS = 45.0
 IBKR_DAILY_GAP_REPAIR_MAX_SEGMENTS_PER_SERIES = 4
 IBKR_DAILY_GAP_REPAIR_MAX_SESSIONS_PER_SEGMENT = 10
+# A daily session the provider answered around but has no bar for is stored with the
+# shared file as a confirmed-missing marker (never a price), so later runs do not ask
+# again until the marker expires. Recent sessions are never marked: the bar may not be
+# published yet.
+IBKR_DAILY_GAP_MARKER_REASON = "daily_session_absent_in_provider_response"
+IBKR_DAILY_GAP_MARKER_RETRY_DAYS = 30
+IBKR_DAILY_GAP_MARKER_MIN_AGE_DAYS = 5
+# After a repair request missed the queue deadline, later repairs in this process do not
+# wait again until this pause is over. The run continues with the bars it has.
+IBKR_DAILY_GAP_REPAIR_QUEUE_PAUSE_SECONDS = 120.0
 IBKR_HOURLY_GAP_REPAIR_TIMEOUT_SECONDS = 300.0
 IBKR_HOURLY_INTERNAL_GAP_THRESHOLD = timedelta(days=7)
 IBKR_HOURLY_GAP_REPAIR_MAX_SEGMENTS_PER_SERIES = 4
@@ -128,6 +147,9 @@ IBKR_INTRADAY_HISTORY_DELAY = timedelta(minutes=20)
 IBKR_STOCK_INDEX_HOURLY_REPAIR_PERIOD = "2000h"
 
 IBKR_CONID_NEGATIVE_CACHE_TTL_SECONDS = 24 * 60 * 60  # 24h (persisted via BacktestCacheManager when enabled)
+# Raise when the stock/index/forex lookup learns new symbol forms, so misses stored by an older lookup are
+# asked again instead of blocking the improved lookup for up to a day.
+IBKR_CONID_NEGATIVE_LOOKUP_VERSION = 3
 
 
 class IbkrFuturesConidLookupError(RuntimeError):
@@ -139,6 +161,8 @@ class IbkrFuturesConidLookupError(RuntimeError):
 
 
 _FUTURES_EXCHANGE_CACHE: Dict[str, str] = {}
+# Roots whose exchange lookup failed in this process, with the fallback that was used.
+_FUTURES_EXCHANGE_FALLBACK_THIS_RUN: Dict[str, str] = {}
 _FUTURES_EXCHANGE_CACHE_LOADED = False
 
 _NEGATIVE_CONID_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -156,7 +180,13 @@ _RUNTIME_HISTORY_NO_DATA_WINDOWS: Dict[str, Tuple[datetime, datetime]] = {}
 # in one run this way. This is in-process state only: it is never written to the cache,
 # so a later process still retries (see the history integrity contract).
 _RUNTIME_ATTEMPTED_HISTORY_SEGMENTS: Dict[str, list[Tuple[datetime, datetime]]] = {}
+# Consecutive empty-payload tail-fetch tracker per runtime key: (streak, last_empty_end_utc).
+# Prevents rolling-window backtests (e.g. XAU/USD hourly) from polling the downloader on every
+# advancing bar when a provider repeatedly returns empty history payloads. Automatically resets
+# on any non-empty fetch or when _RUNTIME_HISTORY_NO_DATA_WINDOWS is cleared.
+_RUNTIME_EMPTY_TAIL_STREAK: Dict[str, Tuple[int, datetime]] = {}
 _RUNTIME_DAILY_GAP_CHECKED_WINDOWS: set[tuple[str, str, str]] = set()
+_RUNTIME_DAILY_GAP_REPAIR_PAUSED_UNTIL: float = 0.0
 _RUNTIME_HOURLY_GAP_CHECKED_SERIES: Dict[
     str,
     tuple[tuple[int, str, str, int], datetime, datetime],
@@ -339,13 +369,30 @@ def symbol_not_found(asset: Asset) -> bool:
     )
 
 
+def _negative_conid_entry_is_current(entry: Dict[str, Any]) -> bool:
+    """A stored miss counts only while it is younger than the expiry and was written by the
+    current lookup. Long-running processes check the age here, not only when the file loads."""
+    try:
+        ts = float(entry.get("ts"))
+    except Exception:
+        return False
+    if (float(time.time()) - ts) > IBKR_CONID_NEGATIVE_CACHE_TTL_SECONDS:
+        return False
+    return entry.get("lookup_version") == IBKR_CONID_NEGATIVE_LOOKUP_VERSION
+
+
 def _record_negative_conid(*, key: str, reason: str, message: str) -> None:
     """Persist a negative cache marker so we stop hammering IBKR for invalid roots/expirations."""
     if not key:
         return
     _load_negative_conid_cache()
     now = float(time.time())
-    _NEGATIVE_CONID_CACHE[key] = {"ts": now, "reason": str(reason), "message": str(message)}
+    _NEGATIVE_CONID_CACHE[key] = {
+        "ts": now,
+        "reason": str(reason),
+        "message": str(message),
+        "lookup_version": IBKR_CONID_NEGATIVE_LOOKUP_VERSION,
+    }
 
     path = _negative_conid_cache_file()
     try:
@@ -405,6 +452,35 @@ def _is_future_or_current_expiration(value: Any) -> bool:
     if expiration_date is None:
         return False
     return expiration_date >= datetime.now(timezone.utc).date()
+
+
+def _auto_futures_exchange(asset) -> str:
+    """Exchange for a futures asset with no explicit exchange: shared cache, lookup, or fallback.
+
+    A failed lookup falls back to IBKR_FUTURES_EXCHANGE (default CME) and that fallback is kept
+    for the rest of this process, so the same lookup is not queued again: a stuck downloader
+    queue made each retry wait its full deadline (30 minutes, twice, on a 3-month MNQ backtest
+    on 2026-11-20).
+    """
+    root = str(getattr(asset, "symbol", "") or "").strip().upper()
+    failed_fallback = _FUTURES_EXCHANGE_FALLBACK_THIS_RUN.get(root)
+    if failed_fallback:
+        return failed_fallback
+    try:
+        return _resolve_futures_exchange(getattr(asset, "symbol", ""))
+    except IbkrFuturesExchangeAmbiguousError:
+        raise
+    except Exception as exc:
+        fallback = (os.environ.get("IBKR_FUTURES_EXCHANGE") or IBKR_DEFAULT_FUTURES_EXCHANGE_FALLBACK).strip().upper()
+        logger.warning(
+            "IBKR futures exchange auto-resolution failed for %s: %s. Falling back to %s",
+            getattr(asset, "symbol", None),
+            exc,
+            fallback,
+        )
+        if root:
+            _FUTURES_EXCHANGE_FALLBACK_THIS_RUN[root] = fallback
+        return fallback
 
 
 def _resolve_futures_exchange(symbol: str) -> str:
@@ -497,12 +573,68 @@ def _us_futures_closed_interval(
         return False
 
 
-def closed_futures_mark(frame: pd.DataFrame, *, timestep: str, when: datetime) -> Optional[float]:
+# Exchange calendars that publish holiday halts and early closes, by product root.
+# Only these groups are covered; any other root keeps the weekend/maintenance rule alone.
+_FUTURES_HOLIDAY_CALENDAR_BY_ROOT = {
+    **dict.fromkeys(("ES", "MES", "NQ", "MNQ", "RTY", "M2K", "YM", "MYM", "EMD"), "CME Globex Equity"),
+    **dict.fromkeys(("GC", "MGC", "SI", "SIL", "HG", "MHG", "PL", "PA"), "CMEGlobex_Metals"),
+    **dict.fromkeys(("CL", "MCL", "QM", "NG", "MNG", "RB", "HO"), "CMEGlobex_Energy"),
+}
+
+
+@lru_cache(maxsize=64)
+def _futures_holiday_session_bounds(calendar_name: str, year: int) -> tuple[np.ndarray, np.ndarray]:
+    """Sorted (open, close) session bounds from an exchange calendar as UTC nanoseconds."""
+    import pandas_market_calendars as mcal
+
+    schedule = get_market_calendar(calendar_name, mcal.get_calendar).schedule(
+        start_date=f"{int(year) - 1}-12-20", end_date=f"{int(year) + 1}-01-10")
+    opens = pd.DatetimeIndex(pd.to_datetime(schedule["market_open"], utc=True)).as_unit("ns").asi8
+    closes = pd.DatetimeIndex(pd.to_datetime(schedule["market_close"], utc=True)).as_unit("ns").asi8
+    order = np.argsort(opens)
+    return opens[order], closes[order]
+
+
+def _futures_exchange_holiday_closed_interval(symbol: Optional[str], start: datetime, end: datetime) -> bool:
+    """True when the product's exchange calendar has no session in [start, end).
+
+    Covers holiday halts and early closes (for example the 13:00 ET equity index halt
+    before Independence Day) that the weekend/maintenance rule does not know. An unknown
+    product or any calendar error returns False, so the gap stays missing.
+    """
+    calendar_name = _FUTURES_HOLIDAY_CALENDAR_BY_ROOT.get(str(symbol or "").strip().upper())
+    if calendar_name is None:
+        return False
+    try:
+        start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
+        if start_ts.tzinfo is None or end_ts.tzinfo is None:
+            return False
+        start_ns = start_ts.tz_convert("UTC").as_unit("ns").value
+        end_ns = end_ts.tz_convert("UTC").as_unit("ns").value
+        if end_ns <= start_ns or end_ts - start_ts > pd.Timedelta(days=7):
+            return False
+        opens, closes = _futures_holiday_session_bounds(calendar_name, start_ts.tz_convert("UTC").year)
+        return not bool(np.any((opens < end_ns) & (closes > start_ns)))
+    except Exception:
+        return False
+
+
+QUIET_REOPEN_GRACE = pd.Timedelta(minutes=15)
+
+
+def closed_futures_mark(frame: pd.DataFrame, *, timestep: str, when: datetime,
+                        symbol: Optional[str] = None,
+                        reopen_grace: Optional[pd.Timedelta] = None) -> Optional[float]:
     """Use a completed trade close only when every later instant was closed.
 
     This is a valuation fallback, never an executable bar or a gap repair. An
-    absent bar after the next opening remains missing, including holiday gaps
-    not represented by the conservative maintenance/weekend calendar.
+    absent bar after the next opening remains missing. With ``symbol``, a holiday
+    halt or early close on that product's exchange calendar also counts as closed;
+    without it only the conservative maintenance/weekend calendar applies.
+
+    ``reopen_grace`` is for valuation after a fresh data lookup already found no bar:
+    for that long after a reopening nothing may have traded yet, so the last real
+    close still values the position. Without it the reopening instant is not closed.
     """
     if frame is None or frame.empty or "close" not in frame:
         return None
@@ -520,7 +652,19 @@ def closed_futures_mark(frame: pd.DataFrame, *, timestep: str, when: datetime) -
         end = completed.index[-1] + pd.Timedelta(seconds=seconds)
         # Include the valuation instant itself: [last close, reopening) is
         # closed, but at reopening a new executable price may already exist.
-        if not _us_futures_closed_interval(end.to_pydatetime(), (now + pd.Timedelta(microseconds=1)).to_pydatetime()):
+        closed_until = (now + pd.Timedelta(microseconds=1)).to_pydatetime()
+        # Right after a reopening nothing may have traded yet. The market was closed
+        # from the last bar until a short grace period ago: still no bar, so the last
+        # real close values the position. After the grace period a missing bar is a
+        # real gap and stays missing. Never a price from after ``now``.
+        quiet_until = (now - reopen_grace).to_pydatetime() if reopen_grace is not None else None
+        closed_now = (_us_futures_closed_interval(end.to_pydatetime(), closed_until)
+                      or _futures_exchange_holiday_closed_interval(symbol, end.to_pydatetime(), closed_until))
+        quiet_after_reopen = (quiet_until is not None and quiet_until > end.to_pydatetime()
+                              and (_us_futures_closed_interval(end.to_pydatetime(), quiet_until)
+                                   or _futures_exchange_holiday_closed_interval(
+                                       symbol, end.to_pydatetime(), quiet_until)))
+        if not (closed_now or quiet_after_reopen):
             return None
         price = float(row["close"])
         return price if math.isfinite(price) else None
@@ -538,7 +682,7 @@ def _us_equity_session_bounds_for_year(year: int, extended_hours: bool) -> tuple
     import pandas_market_calendars as mcal
 
     open_col, close_col = ("pre", "post") if extended_hours else ("market_open", "market_close")
-    schedule = mcal.get_calendar("NYSE").schedule(
+    schedule = get_market_calendar("NYSE", mcal.get_calendar).schedule(
         start_date=f"{int(year)}-01-01",
         end_date=f"{int(year)}-12-31",
         start=open_col,
@@ -590,8 +734,44 @@ def _equity_history_start_for_bars(end_dt: datetime, length: int, timestep: str,
     return end.to_pydatetime()
 
 
+@lru_cache(maxsize=4096)
+def _futures_session_bounds(day):
+    """(open, close) of the rule-calendar futures session for weekday ``day`` (D-1 18:00 to D 17:00 ET)."""
+    import pytz
+
+    ny = pytz.timezone("America/New_York")
+    opened = pd.Timestamp(ny.localize(datetime.combine(day - timedelta(days=1), datetime.min.time())
+                                      .replace(hour=18)))
+    closed = pd.Timestamp(ny.localize(datetime.combine(day, datetime.min.time()).replace(hour=17)))
+    return opened, closed
+
+
+_FUTURES_HISTORY_START_MEMO: Dict[tuple, datetime] = {}
+_FUTURES_HISTORY_START_MEMO_MAX = 4096
+
+
 def _futures_history_start_for_bars(end_dt: datetime, length: int, timestep: str, *,
                                     holiday_sessions: bool = True) -> datetime:
+    """Memoized ``_futures_history_start_for_bars_uncached`` (a pure function of its inputs).
+
+    A routed futures backtest asks for the same (end, length, bar size) several times per
+    simulated minute (valuation and indicator reads); each answer walks the session calendar.
+    """
+    end = pd.Timestamp(end_dt)
+    key = (end.value, end.tzinfo is None, int(length), str(timestep), bool(holiday_sessions))
+    memo = _FUTURES_HISTORY_START_MEMO
+    hit = memo.get(key)
+    if hit is not None:
+        return hit
+    result = _futures_history_start_for_bars_uncached(end_dt, length, timestep, holiday_sessions=holiday_sessions)
+    if len(memo) >= _FUTURES_HISTORY_START_MEMO_MAX:
+        memo.clear()  # simulated time only moves forward, so old answers are not asked again
+    memo[key] = result
+    return result
+
+
+def _futures_history_start_for_bars_uncached(end_dt: datetime, length: int, timestep: str, *,
+                                             holiday_sessions: bool = True) -> datetime:
     """Return a fetch start that can hold ``length`` completed intraday futures bars.
 
     A lookback of N bars is N *trading* bars. Sizing it as N x bar-length of wall
@@ -620,11 +800,7 @@ def _futures_history_start_for_bars(end_dt: datetime, length: int, timestep: str
     if step <= pd.Timedelta(0) or step >= pd.Timedelta(days=1):
         raise ValueError("futures session lookback needs an intraday timestep")
 
-    def session_bounds(day):
-        opened = pd.Timestamp(ny.localize(datetime.combine(day - timedelta(days=1), datetime.min.time())
-                                          .replace(hour=18)))
-        closed = pd.Timestamp(ny.localize(datetime.combine(day, datetime.min.time()).replace(hour=17)))
-        return opened, closed
+    session_bounds = _futures_session_bounds
 
     remaining = int(length)
     day = end.date() + timedelta(days=1)
@@ -839,6 +1015,25 @@ def _previous_close_if_only_session_start_is_open(
         return None
 
 
+def _last_finished_us_equity_session_close(now: datetime) -> Optional[datetime]:
+    """Close (UTC) of the last regular US equity session that finished at or before ``now``."""
+    try:
+        now_ts = pd.Timestamp(_to_utc(now))
+        year = int(now_ts.tz_convert("America/New_York").year)
+        closes = np.concatenate(
+            [
+                _us_equity_session_bounds_for_year(year - 1, False)[1],
+                _us_equity_session_bounds_for_year(year, False)[1],
+            ]
+        )
+        idx = int(np.searchsorted(closes, int(now_ts.value), side="right")) - 1
+        if idx < 0:
+            return None
+        return pd.Timestamp(int(closes[idx]), unit="ns", tz="UTC").to_pydatetime()
+    except Exception:
+        return None
+
+
 def _previous_equity_session_close_before(
     *,
     asset_type: str,
@@ -900,6 +1095,26 @@ def _previous_equity_session_close_before(
         return None
     except Exception:
         return None
+
+
+def _empty_tail_backoff_skips(
+    runtime_key: str,
+    seg_start: datetime,
+    seg_end: datetime,
+    bar_step: timedelta,
+) -> bool:
+    if runtime_key not in _RUNTIME_HISTORY_NO_DATA_WINDOWS:
+        _RUNTIME_EMPTY_TAIL_STREAK.pop(runtime_key, None)
+        return False
+    entry = _RUNTIME_EMPTY_TAIL_STREAK.get(runtime_key)
+    if entry is None:
+        return False
+    streak, last_end = entry
+    if streak < 2 or seg_end <= last_end:
+        return False
+    step = bar_step if (bar_step and bar_step > timedelta(0)) else timedelta(hours=1)
+    min_advance = min(step * (2 ** min(streak - 1, 10)), timedelta(days=7))
+    return (seg_end - last_end) < min_advance
 
 
 def _history_segment_already_attempted(runtime_key: str, seg_start: datetime, seg_end: datetime) -> bool:
@@ -1013,19 +1228,7 @@ def get_price_data(
         )
     effective_exchange = exchange
     if asset_type in {"future", "cont_future"} and not effective_exchange:
-        try:
-            effective_exchange = _resolve_futures_exchange(getattr(asset, "symbol", ""))
-        except IbkrFuturesExchangeAmbiguousError:
-            raise
-        except Exception as exc:
-            fallback = (os.environ.get("IBKR_FUTURES_EXCHANGE") or IBKR_DEFAULT_FUTURES_EXCHANGE_FALLBACK).strip().upper()
-            logger.warning(
-                "IBKR futures exchange auto-resolution failed for %s: %s. Falling back to %s",
-                getattr(asset, "symbol", None),
-                exc,
-                fallback,
-            )
-            effective_exchange = fallback
+        effective_exchange = _auto_futures_exchange(asset)
     if asset_type == "crypto" and not effective_exchange:
         effective_exchange = (os.environ.get("IBKR_CRYPTO_VENUE") or IBKR_DEFAULT_CRYPTO_VENUE).strip().upper()
 
@@ -1051,6 +1254,12 @@ def get_price_data(
     # price a contract when the caller did not pick a source.
     if source is None and not env_source_was_explicit and asset_type == "option":
         history_source = "Midpoint"
+    # IBKR publishes no reliable TRADES bars for forex or spot metals (XAU/USD):
+    # a Trades request returns a fraction of the hours (observed: 28-31 of 50
+    # hourly XAU bars vs 50 of 50 with Midpoint) and the backtest then fails as
+    # "required data unavailable". Midpoint is IBKR's history for these pairs.
+    if source is None and not env_source_was_explicit and asset_type == "forex":
+        history_source = "Midpoint"
 
     # Normalize timestep classification once so callers can pass "day", "1d", "1day", etc.
     try:
@@ -1065,7 +1274,7 @@ def get_price_data(
     # validation before older requested history can be fetched. Use the same
     # stable historical boundary for explicit and continuous futures as for
     # stocks/indexes; daily bars and real-time snapshot APIs remain separate.
-    if asset_type in {"stock", "index", "future", "cont_future"} and not str(timestep_component).endswith("day"):
+    if history_feed_is_delayed(asset_type, timestep):
         latest_available = _to_utc(history_as_of or _ibkr_history_now_utc()) - IBKR_INTRADAY_HISTORY_DELAY
         if end_utc > latest_available:
             if start_utc >= latest_available:
@@ -1144,7 +1353,7 @@ def get_price_data(
         except Exception:
             pass
 
-        frames: list[pd.DataFrame] = []
+        segment_jobs: list[tuple[Asset, datetime, datetime]] = []
         for i, (seg_asset, seg_start, seg_end) in enumerate(segments):
             # Clamp each segment to the requested window.
             seg_start = _to_utc(seg_start)
@@ -1169,7 +1378,11 @@ def get_price_data(
             seg_end = min(_to_utc(seg_end), end_utc)
             if seg_start >= seg_end:
                 continue
-            df_seg = get_price_data(
+            segment_jobs.append((seg_asset, seg_start, seg_end))
+
+        def _load_segment(job: tuple[Asset, datetime, datetime]) -> pd.DataFrame:
+            seg_asset, seg_start, seg_end = job
+            return get_price_data(
                 asset=seg_asset,
                 quote=quote,
                 timestep=timestep,
@@ -1180,8 +1393,24 @@ def get_price_data(
                 source=source,
                 history_as_of=history_as_of,
             )
-            if df_seg is not None and not df_seg.empty:
-                frames.append(df_seg)
+
+        frames: list[pd.DataFrame] = []
+        if len(segment_jobs) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(
+                max_workers=min(4, len(segment_jobs)),
+                thread_name_prefix="ibkr-cont-fut",
+            ) as pool:
+                ordered_results = list(pool.map(_load_segment, segment_jobs))
+            for df_seg in ordered_results:
+                if df_seg is not None and not df_seg.empty:
+                    frames.append(df_seg)
+        else:
+            for job in segment_jobs:
+                df_seg = _load_segment(job)
+                if df_seg is not None and not df_seg.empty:
+                    frames.append(df_seg)
         if not frames:
             return pd.DataFrame()
         stitched = pd.concat(frames, axis=0)
@@ -1260,6 +1489,7 @@ def get_price_data(
         pass
 
     df_cache = _read_cache_frame_with_legacy_name(cache_file, timestep)
+    df_cache = _drop_expired_empty_daily_head_markers(df_cache)
     if equity_basis is not None:
         df_cache = _verified_equity_cache(df_cache, equity_basis)
     # If this series came from a cached parquet (e.g., prefilled via TWS), it may not include the
@@ -1500,6 +1730,15 @@ def get_price_data(
                     seg_end,
                 )
                 continue
+            if _empty_tail_backoff_skips(runtime_no_data_key, seg_start, seg_end, bar_step):
+                logger.debug(
+                    "IBKR empty-tail backoff active for %s timestep=%s: %s -> %s",
+                    getattr(asset, "symbol", None),
+                    timestep,
+                    seg_start,
+                    seg_end,
+                )
+                continue
             _remember_attempted_history_segment(runtime_no_data_key, seg_start, seg_end)
             checkpoint_state = {"frame": df_cache}
 
@@ -1594,6 +1833,20 @@ def get_price_data(
                     except Exception:
                         pass
                 fetched = pd.DataFrame()
+                if (
+                    not classification.persist_negative_cache
+                    and classification.outcome is not HistoryOutcome.TRANSIENT_FAILURE
+                    and _remember_empty_daily_head(
+                        df_cache, asset=asset, quote=quote, timestep=timestep,
+                        exchange=effective_exchange, source=history_source,
+                        include_after_hours=include_after_hours, seg_start=seg_start, seg_end=seg_end,
+                        equity_basis=equity_basis.split_fingerprint if equity_basis else None,
+                    )
+                ):
+                    # A non-transient answer with no usable bars for a wholly past window
+                    # before the first cached bar (observed: a few bytes for the months before
+                    # a listing). Remember it for a bounded time, as for an empty answer.
+                    df_cache = _drop_expired_empty_daily_head_markers(_read_cache_frame(cache_file))
                 if classification.persist_negative_cache:
                     # No-data terminal errors are not recoverable by trying more segments in the
                     # same iteration/window.
@@ -1606,8 +1859,18 @@ def get_price_data(
             # frame captured before paging started.
             df_cache = checkpoint_state["frame"]
             if fetched is None or fetched.empty:
-                # Empty payloads are ambiguous in IBKR. Cool down this process, but do not
-                # persist a cross-process negative marker.
+                # A wholly past window before the first cached bar (the days before a
+                # listing) is remembered for a bounded time so the next run does not wait
+                # in the queue for the same empty answer. Nothing is returned for it.
+                if _remember_empty_daily_head(
+                    df_cache, asset=asset, quote=quote, timestep=timestep,
+                    exchange=effective_exchange, source=history_source,
+                    include_after_hours=include_after_hours, seg_start=seg_start, seg_end=seg_end,
+                    equity_basis=equity_basis.split_fingerprint if equity_basis else None,
+                ):
+                    df_cache = _drop_expired_empty_daily_head_markers(_read_cache_frame(cache_file))
+                # Other empty payloads are ambiguous in IBKR. Cool down this process, but do
+                # not persist a cross-process negative marker.
                 existing_block = _RUNTIME_HISTORY_NO_DATA_WINDOWS.get(runtime_no_data_key)
                 if existing_block is None:
                     _RUNTIME_HISTORY_NO_DATA_WINDOWS[runtime_no_data_key] = (start_utc, end_utc)
@@ -1616,6 +1879,11 @@ def get_price_data(
                         min(existing_block[0], start_utc),
                         max(existing_block[1], end_utc),
                     )
+                prev_streak, prev_empty_end = _RUNTIME_EMPTY_TAIL_STREAK.get(runtime_no_data_key, (0, seg_end))
+                _RUNTIME_EMPTY_TAIL_STREAK[runtime_no_data_key] = (
+                    prev_streak + 1,
+                    max(prev_empty_end, seg_end),
+                )
                 record_history_health(
                     series_id=_history_health_series_id(asset=asset, quote=quote, timestep=timestep,
                         exchange=effective_exchange, source=history_source, include_after_hours=include_after_hours),
@@ -1630,6 +1898,7 @@ def get_price_data(
                 )
                 continue
             if fetched is not None and not fetched.empty:
+                _RUNTIME_EMPTY_TAIL_STREAK.pop(runtime_no_data_key, None)
                 merged = _merge_frames(df_cache, fetched)
                 published = _write_cache_frame(cache_file, merged)
                 if published is not None:
@@ -1682,6 +1951,24 @@ def get_price_data(
         and str(timestep_component).endswith("minute")
     ):
         df_cache = _repair_us_stock_index_minute_gaps(
+            df_cache,
+            cache_file=cache_file,
+            asset=asset,
+            quote=quote,
+            timestep=timestep,
+            start_dt=start_utc,
+            end_dt=end_utc,
+            exchange=effective_exchange,
+            include_after_hours=include_after_hours,
+            source=history_source,
+            source_was_explicit=source_was_explicit,
+        )
+    elif (
+        not df_cache.empty
+        and asset_type == "future"
+        and str(timestep_component).endswith("minute")
+    ):
+        df_cache = _repair_futures_minute_gaps(
             df_cache,
             cache_file=cache_file,
             asset=asset,
@@ -1979,9 +2266,14 @@ def _contract_expiration_date(root_symbol: str, *, year: int, month: int):
         elif anchor == "ng_last_trade":
             expiry = futures_roll._ng_last_trade_date(year, month)
         else:
-            # Default anchor for CME equity index futures is third Friday.
-            expiry = futures_roll._third_friday(year, month)
-        return expiry.date()
+            # Other products resolve through the shared anchor table; the default anchor
+            # (CME equity index futures) is the third Friday.
+            resolve = getattr(futures_roll, "_EXPIRY_ANCHORS", {}).get(anchor) or futures_roll._third_friday
+            expiry = resolve(year, month)
+        # A contract cannot stop trading on an exchange holiday: when the rule day is one
+        # (for example a third Friday that is Juneteenth), the last trade day is the prior
+        # business day. An order bound to the holiday date would name a contract with no bars.
+        return futures_roll._business_day_on_or_before(expiry.date())
     except Exception:
         # Safe fallback: third Friday.
         from datetime import date, timedelta
@@ -2055,6 +2347,7 @@ def _get_cached_bars_for_source(
         pass
 
     df_cache = _read_cache_frame_with_legacy_name(cache_file, timestep)
+    df_cache = _drop_expired_empty_daily_head_markers(df_cache)
     if equity_basis is not None:
         df_cache = _verified_equity_cache(df_cache, equity_basis)
     if not df_cache.empty:
@@ -2290,7 +2583,29 @@ _OLDER_PAGE_RETRY_ATTEMPTS = 2
 _OLDER_PAGE_RETRY_WAIT_SECONDS = 2.0
 
 
-def _fetch_history_between_dates(
+def _fetch_history_between_dates(*, asset: Asset, quote: Optional[Asset], timestep: str, **kwargs) -> pd.DataFrame:
+    """Fetch history, marking the download active for the progress heartbeat.
+
+    The queue client adds queue position and estimated wait to an active download, so a
+    run that waits on market data reports what it waits on instead of looking frozen.
+    """
+    try:
+        from lumibot.tools.thetadata_helper import finalize_download_status, set_download_status
+
+        set_download_status(asset, quote, "ohlc", str(timestep), 0, 1)
+    except Exception:  # progress reporting must never break a fetch
+        finalize_download_status = None  # type: ignore[assignment]
+    try:
+        return _fetch_history_between_dates_impl(asset=asset, quote=quote, timestep=timestep, **kwargs)
+    finally:
+        if finalize_download_status is not None:
+            try:
+                finalize_download_status()
+            except Exception:
+                pass
+
+
+def _fetch_history_between_dates_impl(
     *,
     asset: Asset,
     quote: Optional[Asset],
@@ -2334,6 +2649,21 @@ def _fetch_history_between_dates(
     )
     if first_page_close is not None and start_dt < first_page_close < cursor_end:
         cursor_end = first_page_close
+    # Never ask for bars after now. A daily window that ends tomorrow (a backtest that ends
+    # today, or a padded repair window) used to send a page dated in the future; it can only
+    # come back empty and waits in the shared download queue first. Intraday stock, index and
+    # futures ends are already clamped to the delayed-feed limit in get_price_data.
+    if (bar or "").strip().lower().endswith("d"):
+        history_now = _to_utc(_ibkr_history_now_utc())
+        if cursor_end > history_now:
+            cursor_end = history_now
+        if asset_type in {"stock", "index"}:
+            last_close = _last_finished_us_equity_session_close(history_now)
+            if last_close is not None and start_dt >= last_close:
+                # No finished session lies in the window: there is no daily bar to ask for.
+                return pd.DataFrame()
+        elif start_dt >= cursor_end:
+            return pd.DataFrame()
     chunks: list[pd.DataFrame] = []
     closed_pages_skipped = 0
     futures_empty_open_pages = 0
@@ -2649,6 +2979,9 @@ def _fetch_history_between_dates(
     if not chunks:
         return pd.DataFrame()
 
+    for _older_page, _newer_page in zip(chunks[1:], chunks[:-1]):
+        # Pages are fetched newest first; every join must be on one price scale.
+        _assert_one_price_scale(_newer_page, _older_page)
     merged = pd.concat(chunks, axis=0).sort_index()
     merged = merged[~merged.index.duplicated(keep="last")]
     if conid_refreshed or paging_stalled:
@@ -2841,7 +3174,124 @@ def frame_covers_requested_window(
         except Exception:
             pass
 
+    if asset_type in {"future", "cont_future"} and not normalized_bar.endswith("d") and (not start_covered or not end_covered):
+        # US futures close Friday 17:00 ET -> Sunday 18:00 ET, daily 17:00 -> 18:00 ET, and on
+        # exchange holidays (e.g., Labor Day early close 13:00 ET). A requested edge inside a
+        # closed period has no bars to return; judge coverage at the nearest session edge so
+        # complete prefetched futures series enter `_fully_loaded_series` and avoid per-bar walks.
+        try:
+            def _fut_utc(ts):
+                return ts.tz_convert("UTC") if ts.tzinfo is not None else ts.tz_localize("UTC")
+
+            if not start_covered:
+                session_start = _futures_next_open(_fut_utc(start_local))
+                start_covered = _fut_utc(coverage_start) <= (session_start + tolerance)
+            if not end_covered:
+                session_end = _futures_previous_close(_fut_utc(end_local))
+                end_covered = _fut_utc(coverage_end) >= (session_end - tolerance)
+        except Exception:
+            pass
+
+    if asset_type == "forex" and not normalized_bar.endswith("d") and (not start_covered or not end_covered):
+        # Forex closes from Friday 17:00 ET to Sunday 17:00 ET and briefly each weekday at
+        # 17:00 ET (60 min for spot metals XAU/XAG, 15 min for FX pairs). A window edge inside a
+        # closed period has no bars to return, so judge coverage at the nearest session edge.
+        try:
+            def _utc(ts):
+                return ts.tz_convert("UTC") if ts.tzinfo is not None else ts.tz_localize("UTC")
+
+            sym_upper = str(getattr(asset, "symbol", "") or "").upper()
+            if not start_covered:
+                session_start = _forex_next_open(_utc(start_local), symbol=sym_upper)
+                start_covered = _utc(coverage_start) <= (session_start + tolerance)
+            if not end_covered:
+                session_end = _forex_previous_close(_utc(end_local), symbol=sym_upper)
+                end_covered = _utc(coverage_end) >= (session_end - tolerance)
+        except Exception:
+            pass
+
     return bool(start_covered and end_covered)
+
+
+# Forex daily maintenance break length at 17:00 ET (weekdays). Spot metals (XAU/XAG) break 60m.
+_FOREX_DAILY_BREAK = timedelta(minutes=15)
+_SPOT_METAL_SYMBOLS = frozenset({"XAU", "XAG", "XPT", "XPD"})
+_SPOT_METAL_DAILY_BREAK = timedelta(minutes=60)
+_FUTURES_DAILY_BREAK = timedelta(minutes=60)
+
+
+def _futures_closed_period(ts_utc: pd.Timestamp) -> Optional[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Return (close, reopen) in UTC if CME/US futures are in weekend or daily maintenance break."""
+    et = ts_utc.tz_convert(LUMIBOT_DEFAULT_PYTZ)
+    day_five_pm = pd.Timestamp(LUMIBOT_DEFAULT_PYTZ.localize(datetime(et.year, et.month, et.day, 17, 0)))
+    weekday = et.weekday()  # Mon=0 .. Sun=6
+    # Weekend: Friday 17:00 ET to Sunday 18:00 ET.
+    if weekday == 4 and et >= day_five_pm:
+        close = day_five_pm
+    elif weekday == 5:
+        close = day_five_pm - timedelta(days=1)
+    elif weekday == 6 and et < day_five_pm + _FUTURES_DAILY_BREAK:
+        close = day_five_pm - timedelta(days=2)
+    else:
+        close = None
+    if close is not None:
+        friday = close.tz_convert(LUMIBOT_DEFAULT_PYTZ)
+        sunday = LUMIBOT_DEFAULT_PYTZ.localize(datetime(friday.year, friday.month, friday.day, 18, 0) + timedelta(days=2))
+        return close.tz_convert("UTC"), pd.Timestamp(sunday).tz_convert("UTC")
+    # Weekday daily maintenance break: Monday-Thursday 17:00-18:00 ET.
+    if weekday <= 3 and day_five_pm <= et < day_five_pm + _FUTURES_DAILY_BREAK:
+        return day_five_pm.tz_convert("UTC"), (day_five_pm + _FUTURES_DAILY_BREAK).tz_convert("UTC")
+    return None
+
+
+def _futures_next_open(ts_utc: pd.Timestamp) -> pd.Timestamp:
+    period = _futures_closed_period(ts_utc)
+    return period[1] if period is not None else ts_utc
+
+
+def _futures_previous_close(ts_utc: pd.Timestamp) -> pd.Timestamp:
+    period = _futures_closed_period(ts_utc)
+    return period[0] if period is not None else ts_utc
+
+
+def _forex_closed_period(ts_utc: pd.Timestamp, *, symbol: str = "") -> Optional[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Return (close, reopen) in UTC if forex/spot-metal is closed at ``ts_utc``, else None."""
+    et = ts_utc.tz_convert(LUMIBOT_DEFAULT_PYTZ)
+    day_five_pm = LUMIBOT_DEFAULT_PYTZ.localize(datetime(et.year, et.month, et.day, 17, 0))
+    day_five_pm = pd.Timestamp(day_five_pm)
+    weekday = et.weekday()  # Mon=0 .. Sun=6
+    is_metal = str(symbol or "").upper() in _SPOT_METAL_SYMBOLS
+    daily_break = _SPOT_METAL_DAILY_BREAK if is_metal else _FOREX_DAILY_BREAK
+    reopen_hour = 18 if is_metal else 17
+    # Weekend: Friday 17:00 ET to Sunday 17:00 ET (18:00 ET for spot metals).
+    if weekday == 4 and et >= day_five_pm:
+        close = day_five_pm
+    elif weekday == 5:
+        close = day_five_pm - timedelta(days=1)
+    elif weekday == 6 and et < pd.Timestamp(LUMIBOT_DEFAULT_PYTZ.localize(datetime(et.year, et.month, et.day, reopen_hour, 0))):
+        close = day_five_pm - timedelta(days=2)
+    else:
+        close = None
+    if close is not None:
+        friday = close.tz_convert(LUMIBOT_DEFAULT_PYTZ)
+        sunday = LUMIBOT_DEFAULT_PYTZ.localize(datetime(friday.year, friday.month, friday.day, reopen_hour, 0) + timedelta(days=2))
+        return close.tz_convert("UTC"), pd.Timestamp(sunday).tz_convert("UTC")
+    # Weekday daily break (Monday to Thursday).
+    if weekday <= 3 and day_five_pm <= et < day_five_pm + daily_break:
+        return day_five_pm.tz_convert("UTC"), (day_five_pm + daily_break).tz_convert("UTC")
+    return None
+
+
+def _forex_next_open(ts_utc: pd.Timestamp, *, symbol: str = "") -> pd.Timestamp:
+    """First moment at or after ``ts_utc`` when forex trades."""
+    period = _forex_closed_period(ts_utc, symbol=symbol)
+    return period[1] if period is not None else ts_utc
+
+
+def _forex_previous_close(ts_utc: pd.Timestamp, *, symbol: str = "") -> pd.Timestamp:
+    """Last moment at or before ``ts_utc`` when forex traded."""
+    period = _forex_closed_period(ts_utc, symbol=symbol)
+    return period[0] if period is not None else ts_utc
 
 
 def _downloader_history_meta(payload: Any) -> Dict[str, Any]:
@@ -3068,6 +3518,75 @@ def _derive_bid_ask_from_bid_ask_and_midpoint(
     return out
 
 
+# Two frames joined into one daily series must be on one price scale. A ratio this close
+# to a whole split factor between the same bar in both frames, or between the two bars
+# that meet at the join, means one side is adjusted for a split and the other is not.
+_SPLIT_SIZED_FACTORS = (1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 15.0, 20.0, 25.0, 50.0)
+_SPLIT_SIZED_TOLERANCE = 0.03
+
+
+def _split_sized_ratio(ratio: float) -> Optional[float]:
+    if not math.isfinite(ratio) or ratio <= 0:
+        return None
+    for factor in _SPLIT_SIZED_FACTORS:
+        for target in (factor, 1.0 / factor):
+            if abs(ratio / target - 1.0) <= _SPLIT_SIZED_TOLERANCE:
+                return target
+    return None
+
+
+def _assert_one_price_scale(existing: pd.DataFrame, incoming: pd.DataFrame) -> None:
+    """Refuse to join daily bars that sit on two split scales. Never changes a price."""
+    if "close" not in existing.columns or "close" not in incoming.columns:
+        return
+
+    def _real_daily_close(frame: pd.DataFrame) -> Optional[pd.Series]:
+        if not isinstance(frame.index, pd.DatetimeIndex) or len(frame) < 2:
+            return None
+        mask = (
+            frame["missing"].fillna(False).astype(bool)
+            if "missing" in frame.columns
+            else pd.Series(False, index=frame.index)
+        )
+        close = pd.to_numeric(frame.loc[~mask, "close"], errors="coerce").dropna()
+        close = close[close > 0]
+        if len(close) < 2:
+            return None
+        close = close[~close.index.duplicated(keep="last")].sort_index()
+        spacing = close.index.to_series().diff().dropna()
+        if spacing.empty or spacing.min() < pd.Timedelta(hours=20):
+            return None  # only daily (or slower) series are judged
+        return close
+
+    left = _real_daily_close(existing)
+    right = _real_daily_close(incoming)
+    if left is None or right is None:
+        return
+    shared = left.index.intersection(right.index)
+    if len(shared):
+        ratios = (right.loc[shared] / left.loc[shared]).astype(float)
+        sized = [r for r in ratios if _split_sized_ratio(float(r)) is not None]
+        if sized and len(sized) * 2 >= len(ratios):
+            raise ValueError(
+                "IBKR daily history is on more than one price scale: the same sessions differ by "
+                f"about {sized[0]:.3g}x between the cached bars and the new page (first {shared[0].date()}). "
+                "Nothing was merged; reload this series from the provider."
+            )
+        return
+    older, newer = (left, right) if left.index.max() < right.index.min() else (right, left)
+    if older.index.max() >= newer.index.min():
+        return  # interleaved without shared sessions: not a simple join
+    if newer.index.min() - older.index.max() > pd.Timedelta(days=5):
+        return  # a real gap between the pages proves nothing about scale
+    ratio = float(newer.iloc[0]) / float(older.iloc[-1])
+    if _split_sized_ratio(ratio) is not None:
+        raise ValueError(
+            "IBKR daily history is on more than one price scale: the pages that meet at "
+            f"{newer.index.min().date()} differ by about {ratio:.3g}x in one session. "
+            "Nothing was merged; reload this series from the provider."
+        )
+
+
 def _merge_frames(existing: pd.DataFrame, incoming: pd.DataFrame) -> pd.DataFrame:
     if existing is None or existing.empty:
         merged = incoming
@@ -3078,6 +3597,7 @@ def _merge_frames(existing: pd.DataFrame, incoming: pd.DataFrame) -> pd.DataFram
         # Unknown/unknown non-equity frames retain their existing behavior.
         # A known equity basis may never mix with unknown or another split basis.
         assert_same_basis(existing, incoming)
+        _assert_one_price_scale(existing, incoming)
         merged = pd.concat([existing, incoming], axis=0)
     if merged is None or merged.empty:
         return merged
@@ -3221,9 +3741,54 @@ def _daily_missing_placeholders(
             "volume": [pd.NA] * count,
             "missing": [True] * count,
             "missing_retry_after": [retry_after.isoformat()] * count,
+            "missing_reason": [IBKR_DAILY_GAP_MARKER_REASON] * count,
+            "missing_outcome": [HistoryOutcome.CONFIRMED_NO_DATA.value] * count,
         },
         index=index,
     )
+
+
+def _confirmed_missing_daily_sessions(
+    working: pd.DataFrame,
+    answered: list[tuple[list[pd.Timestamp], pd.DataFrame]],
+) -> list[pd.Timestamp]:
+    """Sessions a non-empty provider response skipped while returning a real bar before them."""
+    if not answered or working is None or working.empty:
+        return []
+
+    def _real_dates(frame: pd.DataFrame) -> set:
+        mask = (
+            frame["missing"].fillna(False).astype(bool)
+            if "missing" in frame.columns
+            else pd.Series(False, index=frame.index)
+        )
+        idx = pd.DatetimeIndex(frame.index[~mask])
+        idx = idx.tz_localize(LUMIBOT_DEFAULT_PYTZ) if idx.tz is None else idx.tz_convert(LUMIBOT_DEFAULT_PYTZ)
+        return {ts.date() for ts in idx}
+
+    have = _real_dates(working)
+    # Sessions are exchange-local dates, so measure their age on the same calendar. A UTC
+    # date runs a day ahead every evening after 7 PM New York and would mark a session as
+    # old one day early.
+    newest_allowed = (
+        datetime.now(timezone.utc).astimezone(LUMIBOT_DEFAULT_PYTZ)
+        - timedelta(days=IBKR_DAILY_GAP_MARKER_MIN_AGE_DAYS)
+    ).date()
+    confirmed: list[pd.Timestamp] = []
+    for group, fetched in answered:
+        response_dates = _real_dates(fetched)
+        if not response_dates:
+            continue
+        for session in group:
+            day = pd.Timestamp(session).tz_convert(LUMIBOT_DEFAULT_PYTZ).date()
+            if day in have or day > newest_allowed:
+                continue
+            if not any(d < day for d in response_dates):
+                continue
+            if not any(d > day for d in have):
+                continue
+            confirmed.append(session)
+    return confirmed
 
 
 def _repair_us_stock_index_daily_gaps(
@@ -3305,8 +3870,17 @@ def _repair_us_stock_index_daily_gaps(
         )
         return aligned
 
+    global _RUNTIME_DAILY_GAP_REPAIR_PAUSED_UNTIL
+    if time.monotonic() < _RUNTIME_DAILY_GAP_REPAIR_PAUSED_UNTIL:
+        # The queue just missed a repair deadline. Do not make this symbol wait too;
+        # forget the check so the repair is tried again once the pause is over.
+        _RUNTIME_DAILY_GAP_CHECKED_WINDOWS.discard(check_key)
+        return aligned
+
     working = aligned
     attempted: list[pd.Timestamp] = []
+    answered: list[tuple[list[pd.Timestamp], pd.DataFrame]] = []
+    queue_missed_deadline = False
     effective_end = min(_to_utc(end_dt), datetime.now(timezone.utc))
     expected = _expected_us_daily_sessions(start_dt=start_dt, end_dt=effective_end)
     groups = split_session_groups(
@@ -3345,8 +3919,14 @@ def _repair_us_stock_index_daily_gaps(
             if fetched is not None and not fetched.empty:
                 fetched = _align_stock_index_daily_to_session_close(fetched)
                 working = _merge_frames(working, fetched)
+                answered.append((list(group), fetched))
         except Exception as exc:
             attempted.extend(group)
+            if isinstance(exc, DownloaderQueueTimeout):
+                queue_missed_deadline = True
+                _RUNTIME_DAILY_GAP_REPAIR_PAUSED_UNTIL = (
+                    time.monotonic() + IBKR_DAILY_GAP_REPAIR_QUEUE_PAUSE_SECONDS
+                )
             logger.warning(
                 "IBKR daily gap repair skipped for %s %s through %s: %s",
                 getattr(asset, "symbol", None),
@@ -3360,7 +3940,8 @@ def _repair_us_stock_index_daily_gaps(
     # the missing sessions, keeping the same instrument/source and deadline.
     real = working.loc[~working.get("missing", pd.Series(False, index=working.index)).fillna(False).astype(bool)]
     remaining_sessions = [session for session in gaps if session.date() not in set(real.index.date)]
-    if remaining_sessions and not real.empty and deadline > time.perf_counter():
+    alternate_failed = False
+    if remaining_sessions and not real.empty and deadline > time.perf_counter() and not queue_missed_deadline:
         try:
             alt_start, alt_end = padded_repair_window(remaining_sessions, padding_days=4)
             alternate = _fetch_history_between_dates(
@@ -3387,7 +3968,33 @@ def _repair_us_stock_index_daily_gaps(
             else:
                 logger.warning("IBKR alternate daily route lacks compatible overlap for %s", getattr(asset, "symbol", None))
         except Exception as exc:
+            alternate_failed = True
+            if isinstance(exc, DownloaderQueueTimeout):
+                _RUNTIME_DAILY_GAP_REPAIR_PAUSED_UNTIL = (
+                    time.monotonic() + IBKR_DAILY_GAP_REPAIR_QUEUE_PAUSE_SECONDS
+                )
             logger.warning("IBKR alternate daily route unavailable for %s: %s", getattr(asset, "symbol", None), type(exc).__name__)
+
+    # Remember sessions the provider answered around but has no bar for. Evidence
+    # required: the same response holds a real bar before the session, a real bar after
+    # it exists (in the response or already in the file), and the session is old enough
+    # that its bar cannot simply be unpublished. A failed or empty request proves nothing
+    # and stores nothing.
+    confirmed_missing = _confirmed_missing_daily_sessions(working, answered)
+    if confirmed_missing:
+        retry_days = 1 if alternate_failed else IBKR_DAILY_GAP_MARKER_RETRY_DAYS
+        working = _merge_frames(
+            working,
+            _daily_missing_placeholders(
+                confirmed_missing,
+                retry_after=datetime.now(timezone.utc) + timedelta(days=retry_days),
+            ),
+        )
+        logger.info(
+            "IBKR daily sessions without a provider bar remembered for %s: %s",
+            getattr(asset, "symbol", None),
+            ", ".join(session.date().isoformat() for session in confirmed_missing[:10]),
+        )
 
     missing_mask = (
         working["missing"].fillna(False).astype(bool)
@@ -3876,6 +4483,222 @@ def _minute_session_markers(
     )
 
 
+# A futures minute cache can hold a hole between two earlier downloads (two backtests that
+# each fetched their own window). Only a hole of at least this long while the exchange was
+# open is fetched again; shorter quiet stretches are ordinary no-trade minutes.
+IBKR_FUTURES_MINUTE_GAP_MIN = timedelta(hours=2)
+# A hole the provider answered with no bars gets a note at its first bar time, so later
+# backtests do not ask again until the note expires (IBKR_GAP_RETRY_TTL_SECONDS).
+IBKR_FUTURES_GAP_MARKER_REASON = "futures_gap_empty"
+_RUNTIME_FUTURES_GAPS_TRIED: Dict[str, set] = {}
+
+
+def _futures_series_bar_step(timestep: str) -> pd.Timedelta:
+    """Bar length of an intraday series ("minute", "5 minutes", "30minute"); one minute if unknown."""
+    try:
+        seconds = int(_timestep_to_ibkr_bar(timestep)[1])
+    except Exception:
+        seconds = 60
+    return pd.Timedelta(seconds=seconds if 0 < seconds < 24 * 60 * 60 else 60)
+
+
+def _futures_minute_interior_gaps(
+    df_cache: pd.DataFrame,
+    *,
+    symbol: Optional[str],
+    start_dt: datetime,
+    end_dt: datetime,
+    bar_step: Optional[timedelta] = None,
+    now: Optional[datetime] = None,
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Stretches between two cached real bars, inside the window, where the exchange was open.
+
+    The maintenance break, weekends and exchange holiday halts are closures, not holes.
+    Window edges are the caller's job; only gaps between two real bars count.
+
+    ``bar_step`` is the bar length of the series. A bar is labelled by its start, so the
+    first bar that can be missing after a real one starts one whole bar later: on 5 minute
+    bars the last bar before the 17:00 ET close starts at 16:55 and nothing is missing
+    until 17:00. A gap also needs IBKR_FUTURES_MINUTE_GAP_MIN of open time inside it, so a
+    contract that stopped printing shortly before a close is not asked across the closure.
+    A gap holding an unexpired empty-answer note is skipped.
+    """
+    if df_cache is None or df_cache.empty:
+        return []
+    all_idx = pd.DatetimeIndex(df_cache.index)
+    all_idx = all_idx.tz_localize(LUMIBOT_DEFAULT_PYTZ) if all_idx.tz is None else all_idx.tz_convert(LUMIBOT_DEFAULT_PYTZ)
+    idx = all_idx
+    noted = pd.DatetimeIndex([], tz=LUMIBOT_DEFAULT_PYTZ)
+    if "missing" in df_cache.columns:
+        missing_mask = df_cache["missing"].fillna(False).astype(bool).to_numpy()
+        idx = all_idx[~missing_mask]
+        if bool(missing_mask.any()) and {"missing_reason", "missing_retry_after"}.issubset(df_cache.columns):
+            note_mask = missing_mask & (
+                df_cache["missing_reason"].fillna("").astype(str).to_numpy() == IBKR_FUTURES_GAP_MARKER_REASON)
+            if bool(note_mask.any()):
+                now_utc = pd.Timestamp(now or _ibkr_history_now_utc())
+                now_utc = now_utc.tz_localize(timezone.utc) if now_utc.tzinfo is None else now_utc.tz_convert(timezone.utc)
+                retry_after = pd.to_datetime(df_cache.loc[note_mask, "missing_retry_after"], utc=True, errors="coerce")
+                fresh = (retry_after > now_utc).fillna(False).to_numpy()
+                noted = all_idx[note_mask][fresh]
+    idx = idx.sort_values()
+    start = pd.Timestamp(_to_utc(start_dt)).tz_convert(LUMIBOT_DEFAULT_PYTZ)
+    end = pd.Timestamp(_to_utc(end_dt)).tz_convert(LUMIBOT_DEFAULT_PYTZ)
+    idx = idx[(idx >= start) & (idx <= end)]
+    if len(idx) < 2:
+        return []
+    step = pd.Timedelta(bar_step) if bar_step is not None else pd.Timedelta(minutes=1)
+    if not pd.Timedelta(0) < step < pd.Timedelta(days=1):
+        step = pd.Timedelta(minutes=1)
+    minimum = pd.Timedelta(IBKR_FUTURES_MINUTE_GAP_MIN)
+    gaps: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    spans = idx[1:] - idx[:-1]
+    for position in np.flatnonzero(spans > minimum):
+        gap_start, gap_end = idx[position] + step, idx[position + 1]
+        if gap_end <= gap_start:
+            continue
+        if (_us_futures_closed_interval(gap_start.to_pydatetime(), gap_end.to_pydatetime())
+                or _futures_exchange_holiday_closed_interval(
+                    symbol, gap_start.to_pydatetime(), gap_end.to_pydatetime())):
+            continue
+        open_time = sum(((seg_end - seg_start) for seg_start, seg_end in
+                         _futures_open_segments(gap_start, gap_end, symbol)), pd.Timedelta(0))
+        if open_time < minimum:
+            continue
+        if len(noted) and bool(((noted >= gap_start) & (noted < gap_end)).any()):
+            continue
+        gaps.append((gap_start, gap_end))
+    return gaps
+
+
+def _futures_open_segments(
+    start: pd.Timestamp, end: pd.Timestamp, symbol: Optional[str]
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Split [start, end) into the stretches in which the exchange was open (30 minute steps)."""
+    step = pd.Timedelta(minutes=30)
+    segments: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    open_from: Optional[pd.Timestamp] = None
+    cursor = start
+    while cursor < end:
+        nxt = min(cursor + step, end)
+        closed = (_us_futures_closed_interval(cursor.to_pydatetime(), nxt.to_pydatetime())
+                  or _futures_exchange_holiday_closed_interval(symbol, cursor.to_pydatetime(), nxt.to_pydatetime()))
+        if closed:
+            if open_from is not None:
+                segments.append((open_from, cursor))
+                open_from = None
+        elif open_from is None:
+            open_from = cursor
+        cursor = nxt
+    if open_from is not None:
+        segments.append((open_from, end))
+    return segments
+
+
+def _futures_gap_empty_notes(
+    gaps: list[tuple[pd.Timestamp, pd.Timestamp]], *, retry_after: datetime
+) -> pd.DataFrame:
+    """One placeholder row per gap the provider answered empty. Never a price."""
+    count = len(gaps)
+    return pd.DataFrame(
+        {
+            "open": [pd.NA] * count,
+            "high": [pd.NA] * count,
+            "low": [pd.NA] * count,
+            "close": [pd.NA] * count,
+            "volume": [pd.NA] * count,
+            "missing": [True] * count,
+            "missing_retry_after": [retry_after.isoformat()] * count,
+            "missing_reason": [IBKR_FUTURES_GAP_MARKER_REASON] * count,
+        },
+        index=pd.DatetimeIndex([gap_start for gap_start, _ in gaps]),
+    )
+
+
+def _repair_futures_minute_gaps(
+    df_cache: pd.DataFrame,
+    *,
+    cache_file: Path,
+    asset: Asset,
+    quote: Optional[Asset],
+    timestep: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    exchange: Optional[str],
+    include_after_hours: bool,
+    source: str,
+    source_was_explicit: bool,
+) -> pd.DataFrame:
+    """Fetch the hours missing inside a cached dated-futures intraday series, once per process.
+
+    WHY (2026-11-16): a six month MNQ backtest holding the December contract failed after
+    21 minutes because the shared cache had no bars for 22 hours (Thursday 18:00 to Friday
+    15:55 ET) between two earlier downloads. Only stock and index minute caches had hole
+    repair, so the hole was served silently and every valuation in it counted as missing
+    data.
+
+    WHY (2026-11-17): gaps are measured in bars of the series, not minutes. With a one
+    minute step on 5 minute bars every weekend and holiday close looked like a hole and a
+    three month backtest sent 23 requests that could only come back empty before its first
+    simulated bar. A hole the provider answers with no bars at all now gets a note in the
+    cache so later backtests do not ask again until it expires; a failed request writes
+    nothing and the next process retries it.
+    """
+    series_key = str(cache_file)
+    tried = _RUNTIME_FUTURES_GAPS_TRIED.setdefault(series_key, set())
+    bar_step = _futures_series_bar_step(timestep)
+    gaps = [gap for gap in _futures_minute_interior_gaps(
+        df_cache, symbol=getattr(asset, "symbol", None), start_dt=start_dt, end_dt=end_dt, bar_step=bar_step)
+        if gap not in tried]
+    if not gaps:
+        return df_cache
+    logger.info("IBKR futures minute cache repair: %d hole(s) inside the cached window for %s (%s to %s)",
+                len(gaps), getattr(asset, "symbol", None), gaps[0][0], gaps[-1][1])
+    working = df_cache
+    symbol = getattr(asset, "symbol", None)
+    answered_empty: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    for gap in reversed(gaps):
+        tried.add(gap)
+        failed = False
+        got_bars = False
+        # One request per open stretch: history pages backward and stops at the first
+        # empty page, so a window that ends inside a closure or spans one comes back short.
+        for open_start, open_end in reversed(_futures_open_segments(gap[0], gap[1], symbol)):
+            try:
+                fetched = _fetch_history_between_dates(
+                    asset=asset, quote=quote, timestep=timestep,
+                    start_dt=open_start.to_pydatetime(), end_dt=open_end.to_pydatetime(),
+                    exchange=exchange, include_after_hours=include_after_hours,
+                    source=source, source_was_explicit=source_was_explicit,
+                    _record_missing_on_empty=False,
+                )
+            except Exception as exc:
+                failed = True
+                logger.warning("IBKR futures minute cache repair could not fetch %s %s to %s: %s",
+                               symbol, open_start, open_end, exc)
+                continue
+            if fetched is not None and not fetched.empty:
+                working = _merge_frames(working, fetched)
+                fetched_idx = pd.DatetimeIndex(fetched.index)
+                fetched_idx = (fetched_idx.tz_localize(LUMIBOT_DEFAULT_PYTZ) if fetched_idx.tz is None
+                               else fetched_idx.tz_convert(LUMIBOT_DEFAULT_PYTZ))
+                if "missing" in fetched.columns:
+                    fetched_idx = fetched_idx[~fetched["missing"].fillna(False).astype(bool).to_numpy()]
+                if bool(((fetched_idx >= gap[0]) & (fetched_idx < gap[1])).any()):
+                    got_bars = True
+        if not failed and not got_bars:
+            # Every open stretch was answered and none had a bar: remember that, for a while.
+            answered_empty.append(gap)
+    if answered_empty:
+        retry_after = _ibkr_history_now_utc() + timedelta(seconds=IBKR_GAP_RETRY_TTL_SECONDS)
+        working = _merge_frames(working, _futures_gap_empty_notes(answered_empty, retry_after=retry_after))
+    if not working.equals(df_cache):
+        published = _write_cache_frame(cache_file, working)
+        if published is not None:
+            working = published
+    return working
+
+
 def _repair_us_stock_index_minute_gaps(
     df_cache: pd.DataFrame,
     *,
@@ -4215,6 +5038,90 @@ def _window_is_placeholder_covered(
         return False
 
 
+def _real_bar_index(df_cache: pd.DataFrame) -> pd.DatetimeIndex:
+    if df_cache is None or df_cache.empty:
+        return pd.DatetimeIndex([])
+    if "missing" in df_cache.columns:
+        mask = ~df_cache["missing"].fillna(False).astype(bool)
+        return pd.DatetimeIndex(df_cache.index[mask.to_numpy()])
+    return pd.DatetimeIndex(df_cache.index)
+
+
+def _drop_expired_empty_daily_head_markers(df_cache: pd.DataFrame, *, now: Optional[datetime] = None) -> pd.DataFrame:
+    """Forget empty-head markers whose retry time has passed, so the window is asked again.
+
+    Only rows written by ``_remember_empty_daily_head`` are touched. A marker is a cache
+    bookkeeping row and is never returned to a strategy as a bar.
+    """
+    needed = {"missing", "missing_reason", "missing_retry_after"}
+    if df_cache is None or df_cache.empty or not needed.issubset(df_cache.columns):
+        return df_cache
+    try:
+        ours = (df_cache["missing"].fillna(False).astype(bool)
+                & df_cache["missing_reason"].fillna("").astype(str).eq(IBKR_EMPTY_DAILY_HEAD_REASON))
+        if not bool(ours.any()):
+            return df_cache
+        retry_after = pd.to_datetime(df_cache["missing_retry_after"], utc=True, errors="coerce")
+        now_ts = pd.Timestamp(_to_utc(now or datetime.now(timezone.utc)))
+        expired = ours & (retry_after.isna() | (retry_after <= now_ts))
+        if not bool(expired.any()):
+            return df_cache
+        return df_cache.loc[~expired.to_numpy()]
+    except Exception:
+        return df_cache
+
+
+def _remember_empty_daily_head(
+    df_cache: pd.DataFrame,
+    *,
+    asset: Asset,
+    quote: Optional[Asset],
+    timestep: str,
+    exchange: Optional[str],
+    source: str,
+    include_after_hours: bool,
+    seg_start: datetime,
+    seg_end: datetime,
+    equity_basis: str | None = None,
+) -> bool:
+    """Persist a bounded "nothing here" marker for an empty, wholly past daily head window.
+
+    Qualifies only when every condition holds: US stock or index, daily bars, the cache holds
+    real bars and the window ends at or before the first of them, and the window ended at
+    least ``IBKR_EMPTY_DAILY_HEAD_MIN_AGE`` ago. Returns True when a marker was written.
+    """
+    try:
+        if _normalize_asset_type(getattr(asset, "asset_type", "")) not in {"stock", "index"}:
+            return False
+        if not str(_timestep_component(timestep)).endswith("day"):
+            return False
+        real = _real_bar_index(df_cache)
+        if real.empty:
+            return False
+        first_real = pd.Timestamp(real.min())
+        first_real = first_real.tz_localize(LUMIBOT_DEFAULT_PYTZ) if first_real.tzinfo is None else first_real
+        seg_start_ts, seg_end_ts = pd.Timestamp(_to_utc(seg_start)), pd.Timestamp(_to_utc(seg_end))
+        if seg_end_ts > first_real.tz_convert("UTC") or seg_start_ts >= seg_end_ts:
+            return False
+        if seg_end_ts > pd.Timestamp(_to_utc(_ibkr_history_now_utc())) - IBKR_EMPTY_DAILY_HEAD_MIN_AGE:
+            return False
+        marker_end = (seg_end_ts - pd.Timedelta(seconds=1)).to_pydatetime()
+        _record_missing_window(
+            asset=asset, quote=quote, timestep=timestep, exchange=exchange, source=source,
+            include_after_hours=include_after_hours, start_dt=seg_start_ts.to_pydatetime(),
+            end_dt=marker_end, reason=IBKR_EMPTY_DAILY_HEAD_REASON,
+            outcome=HistoryOutcome.CONFIRMED_NO_DATA, equity_basis=equity_basis,
+            retry_after_seconds=IBKR_EMPTY_DAILY_HEAD_TTL_SECONDS,
+        )
+        logger.info(
+            "IBKR daily history for %s holds no bars before %s; remembered for %d days",
+            getattr(asset, "symbol", None), first_real.date(), IBKR_EMPTY_DAILY_HEAD_TTL_SECONDS // 86400,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _record_missing_window(
     *,
     asset: Asset,
@@ -4228,6 +5135,7 @@ def _record_missing_window(
     reason: str,
     outcome: HistoryOutcome,
     equity_basis: str | None = None,
+    retry_after_seconds: int = IBKR_GAP_RETRY_TTL_SECONDS,
 ) -> None:
     if outcome is not HistoryOutcome.CONFIRMED_NO_DATA:
         raise ValueError("Only confirmed_no_data may be persisted as a missing window")
@@ -4261,7 +5169,7 @@ def _record_missing_window(
 
     df = _read_cache_frame(cache_file)
     retry_after = datetime.now(timezone.utc) + timedelta(
-        seconds=IBKR_GAP_RETRY_TTL_SECONDS
+        seconds=int(retry_after_seconds)
     )
     placeholder = pd.DataFrame(
         {
@@ -4509,7 +5417,7 @@ def _get_futures_daily_bars(
     start_local = start_utc.astimezone(LUMIBOT_DEFAULT_PYTZ)
     end_local = end_utc.astimezone(LUMIBOT_DEFAULT_PYTZ)
 
-    cal = mcal.get_calendar("us_futures")
+    cal = get_market_calendar("us_futures", mcal.get_calendar)
     schedule = cal.schedule(
         start_date=pd.Timestamp(start_utc.date()) - pd.Timedelta(days=2),
         end_date=pd.Timestamp(end_utc.date()) + pd.Timedelta(days=2),
@@ -4763,7 +5671,7 @@ def _resolve_conid(
         _load_negative_conid_cache()
         for key in candidates:
             neg_hit = _NEGATIVE_CONID_CACHE.get(key)
-            if isinstance(neg_hit, dict):
+            if isinstance(neg_hit, dict) and _negative_conid_entry_is_current(neg_hit):
                 cached_msg = str(neg_hit.get("message") or "").strip() or (
                     f"IBKR conid lookup is negatively cached for {asset.symbol} (type={asset_type})."
                 )
@@ -5162,14 +6070,49 @@ def _lookup_conid_remote(
     if asset_type == "option":
         return _lookup_conid_option(asset=asset, quote=quote, exchange=exchange)
 
+    base_symbol_upper = str(getattr(asset, "symbol", "") or "").strip().upper()
+    spot_metal_symbols = {"XAU", "XAG", "XPT", "XPD"}
+
     preferred_sec_types: tuple[str, ...] = ()
     if asset_type == "stock":
         preferred_sec_types = ("STK",)
     elif asset_type == "index":
         preferred_sec_types = ("IND",)
+    elif asset_type == "forex":
+        preferred_sec_types = ("CMDTY", "CASH") if base_symbol_upper in spot_metal_symbols else ("CASH",)
 
-    requested_currency = str(getattr(quote, "symbol", "") or "").strip().upper() if asset_type == "stock" else ""
-    contract_currencies: Dict[int, str] = {}
+    requested_currency = (
+        str(getattr(quote, "symbol", "") or "").strip().upper()
+        if asset_type in {"stock", "forex"}
+        else ""
+    )
+    if asset_type == "forex" and requested_currency and base_symbol_upper == requested_currency:
+        message = (
+            f"Unable to resolve IBKR conid for {asset.symbol} "
+            f"(type={asset_type}, currency={requested_currency}): identical base and quote currency"
+        )
+        _record_negative_conid(
+            key=_conid_key(asset=asset, quote=quote, exchange=exchange).to_key(),
+            reason="no_conid",
+            message=message,
+        )
+        raise RuntimeError(message)
+
+    contract_infos: Dict[int, Dict[str, Any]] = {}
+    last_contract_info_error: Optional[Exception] = None
+
+    def _forex_symbol_tokens(raw_sym: str) -> tuple[str, Optional[str]]:
+        token = str(raw_sym or "").strip().upper()
+        if not token:
+            return "", None
+        for sep in (".", "/", "-", " "):
+            if sep in token:
+                parts = [p for p in token.split(sep) if p]
+                if len(parts) >= 2:
+                    return parts[0], parts[1]
+        if len(token) == 6 and token.isalpha():
+            return token[:3], token[3:]
+        return token, None
 
     def _payload_item_matches_sec_type(item: dict, allowed: tuple[str, ...]) -> bool:
         if not allowed:
@@ -5184,6 +6127,25 @@ def _lookup_conid_remote(
                     return True
         return False
 
+    def _get_contract_info_cached(conid: int) -> Dict[str, Any]:
+        nonlocal definite_answers, last_contract_info_error
+        if conid not in contract_infos:
+            try:
+                info = _fetch_contract_info(conid)
+            except Exception as exc:
+                logger.warning(
+                    "IBKR contract info lookup failed for candidate conid=%s (%s); continuing search.",
+                    conid,
+                    exc,
+                )
+                definite_answers = False
+                last_contract_info_error = exc
+                info = {}
+            if not isinstance(info, dict) or not info:
+                definite_answers = False
+            contract_infos[conid] = info if isinstance(info, dict) else {}
+        return contract_infos[conid]
+
     def _extract_conid(payload: Any, allowed: tuple[str, ...]) -> Optional[int]:
         if not isinstance(payload, list):
             return None
@@ -5193,43 +6155,116 @@ def _lookup_conid_remote(
             if not _payload_item_matches_sec_type(item, allowed):
                 continue
             conid = item.get("conid")
-            if conid is not None:
-                conid = int(conid)
+            if conid is None:
+                continue
+            conid = int(conid)
+            if asset_type == "forex":
+                item_sym = str(item.get("symbol") or "").strip().upper()
+                item_local = str(item.get("localSymbol") or item.get("local_symbol") or "").strip().upper()
+                item_curr = str(item.get("currency") or "").strip().upper()
+                sym_base, sym_quote = _forex_symbol_tokens(item_local or item_sym)
+                if sym_base and sym_base != base_symbol_upper:
+                    continue
                 if requested_currency:
-                    # A stock symbol can identify listings priced in different currencies.
-                    # Search results omit currency; inspect each distinct contract once.
-                    if conid not in contract_currencies:
-                        info = _fetch_contract_info(conid)
-                        contract_currencies[conid] = str(info.get("currency") or "").strip().upper()
-                    if contract_currencies[conid] != requested_currency:
+                    if item_curr and item_curr != requested_currency:
                         continue
+                    if sym_quote and sym_quote != requested_currency:
+                        continue
+                    pair_confirmed_inline = (
+                        (sym_base == base_symbol_upper and sym_quote == requested_currency)
+                        or (sym_base == base_symbol_upper and item_curr == requested_currency)
+                    )
+                    if not pair_confirmed_inline:
+                        info = _get_contract_info_cached(conid)
+                        info_sec = str(info.get("instrument_type") or info.get("secType") or "").strip().upper()
+                        if allowed and info_sec and info_sec not in allowed:
+                            continue
+                        info_curr = str(info.get("currency") or "").strip().upper()
+                        if info_curr != requested_currency:
+                            continue
+                        info_sym = str(info.get("local_symbol") or info.get("symbol") or "").strip().upper()
+                        if info_sym:
+                            info_base, info_quote = _forex_symbol_tokens(info_sym)
+                            if info_base and info_base != base_symbol_upper:
+                                continue
+                            if info_quote and info_quote != requested_currency:
+                                continue
                 return conid
+            if requested_currency:
+                # A stock symbol can identify listings priced in different currencies.
+                # Search results omit currency; inspect each distinct contract once.
+                info = _get_contract_info_cached(conid)
+                if str(info.get("currency") or "").strip().upper() != requested_currency:
+                    continue
+            return conid
         return None
 
     base_url = _downloader_base_url()
     url = f"{base_url}/ibkr/iserver/secdef/search"
 
-    if preferred_sec_types:
-        for sec_type in preferred_sec_types:
-            payload = queue_request(
-                url=url,
-                querystring={"symbol": asset.symbol, "secType": sec_type},
-                headers=None,
-                timeout=None,
-            )
-            conid = _extract_conid(payload, (sec_type,))
-            if conid is not None:
-                return int(conid)
+    # The symbol as written first. A stock share class written with a dot or a dash ("ABC.B",
+    # "ABC-B") is listed by IBKR with a space ("ABC B"), so that form is asked next when the
+    # written one finds nothing. For forex/spot metals with an explicit quote currency, query
+    # the pair notation first (e.g. "USD.JPY" or "XAUUSD") before falling back to base symbol.
+    if asset_type == "forex" and requested_currency:
+        if base_symbol_upper in spot_metal_symbols:
+            search_symbols = [
+                f"{base_symbol_upper}{requested_currency}",
+                f"{base_symbol_upper}.{requested_currency}",
+                base_symbol_upper,
+            ]
+        else:
+            search_symbols = [
+                f"{base_symbol_upper}.{requested_currency}",
+                base_symbol_upper,
+            ]
+    else:
+        search_symbols = [asset.symbol]
+    # Only a short class suffix counts ("ABC.B", "ABC-A"); other dashed or dotted symbols are
+    # asked as written, so an unknown symbol still costs the same two lookups.
+    if asset_type == "stock" and re.fullmatch(r"[A-Za-z]+[.-][A-Za-z]{1,2}", str(asset.symbol)):
+        spaced = str(asset.symbol).replace(".", " ").replace("-", " ")
+        if spaced not in search_symbols:
+            search_symbols.append(spaced)
 
-    # Default: fall back to secdef search, but still filter ambiguous symbols by asset type.
-    payload = queue_request(url=url, querystring={"symbol": asset.symbol}, headers=None, timeout=None)
-    conid = _extract_conid(payload, preferred_sec_types)
-    if conid is not None:
-        return int(conid)
+    # Only a list of contracts (empty or not) or the queue's explicit no-data answer says the
+    # contract does not exist. Any other answer (a gateway or error object) is not stored as a miss.
+    definite_answers = True
+
+    def _note_answer(payload: Any) -> None:
+        nonlocal definite_answers
+        if payload is not None and not isinstance(payload, list):
+            definite_answers = False
+
+    for search_symbol in search_symbols:
+        if preferred_sec_types:
+            for sec_type in preferred_sec_types:
+                payload = queue_request(
+                    url=url,
+                    querystring={"symbol": search_symbol, "secType": sec_type},
+                    headers=None,
+                    timeout=None,
+                )
+                _note_answer(payload)
+                conid = _extract_conid(payload, (sec_type,))
+                if conid is not None:
+                    return int(conid)
+
+        # Default: fall back to secdef search, but still filter ambiguous symbols by asset type.
+        payload = queue_request(url=url, querystring={"symbol": search_symbol}, headers=None, timeout=None)
+        _note_answer(payload)
+        conid = _extract_conid(payload, preferred_sec_types)
+        if conid is not None:
+            return int(conid)
 
     currency_detail = f", currency={requested_currency}" if requested_currency else ""
     message = f"Unable to resolve IBKR conid for {asset.symbol} (type={asset_type}{currency_detail})"
-    _record_negative_conid(key=_conid_key(asset=asset, quote=quote, exchange=exchange).to_key(), reason="no_conid", message=message)
+    if definite_answers:
+        _record_negative_conid(key=_conid_key(asset=asset, quote=quote, exchange=exchange).to_key(), reason="no_conid", message=message)
+    else:
+        logger.warning("IBKR conid lookup for %s got a non-definite answer; not stored as a miss.", asset.symbol)
+    if last_contract_info_error is not None:
+        raise RuntimeError(f"{message}: {last_contract_info_error}") from last_contract_info_error
     raise RuntimeError(message)
 
 
@@ -5733,6 +6768,21 @@ def _asset_folder(asset: Asset) -> str:
     return asset_type or "asset"
 
 
+def history_feed_is_delayed(asset_type: Any, timestep: Any) -> bool:
+    """True when IBKR history for this asset type and bar size trails now by
+    ``IBKR_INTRADAY_HISTORY_DELAY``: intraday bars for stocks, indexes and futures.
+
+    Daily bars, forex and crypto have no such delay."""
+    normalized = _normalize_asset_type(asset_type)
+    if normalized not in {"stock", "index", "future", "cont_future"}:
+        return False
+    try:
+        _bar, _seconds, component = _timestep_to_ibkr_bar(str(timestep or "minute"))
+    except Exception:
+        component = _timestep_component(str(timestep or "minute"))
+    return not str(component).endswith("day")
+
+
 def _timestep_component(timestep: str) -> str:
     cleaned = str(timestep or "minute").strip().lower()
     return cleaned.replace(" ", "")
@@ -5954,7 +7004,13 @@ def _verified_current_equity_basis(symbol, now):
     # Friday, not an impossible Saturday daily row that causes full-history fetches.
     closes = pd.DatetimeIndex(sessions["market_close"]).tz_convert(LUMIBOT_DEFAULT_PYTZ)
     closes = closes[closes.date <= local.date()]
-    latest_session = closes[-1]
+    # The source (Yahoo) has no row for a session until after it closes and the
+    # source updates, so demanding today's row sent every trading-day run to the
+    # private cache (cold, never shared). One session of lag is accepted: the
+    # split list is part of the cache key, so a split on the missing day changes the
+    # key and refetches. Two or more sessions behind stays unverified.
+    # After a weekend or holiday the last closed session is still required.
+    latest_session = closes[-2] if len(closes) >= 2 and closes[-1].date() == local.date() else closes[-1]
     needed = latest_session.normalize().to_pydatetime()
     # A historical replay must still learn splits effective since its end date.
     # Reuse the provider's existing persistent cache, but demand current coverage.
@@ -6322,8 +7378,14 @@ def _conid_key(asset: Asset, quote: Optional[Asset], exchange: Optional[str]) ->
             expiration = str(asset.expiration)
     if asset_type == "option":
         expiration = f"{expiration}|{_option_strike_text(asset)}|{str(getattr(asset, 'right', '') or '').upper()}"
+    if asset_type == "forex":
+        # Version forex cache keys so legacy conids.json entries poisoned by non-CASH STK symbols
+        # (e.g. STK 'USD' under forex|USD|JPY||) are ignored and re-resolved via CASH/CMDTY checks.
+        key_asset_type = "forex:v2"
+    else:
+        key_asset_type = asset_type
     return IbkrConidKey(
-        asset_type=asset_type,
+        asset_type=key_asset_type,
         symbol=symbol,
         quote_symbol=quote_symbol,
         exchange=exch,

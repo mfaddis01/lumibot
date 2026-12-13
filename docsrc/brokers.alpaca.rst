@@ -4,7 +4,7 @@ Alpaca API Trading with LumiBot
 .. meta::
    :description: Connect LumiBot to Alpaca for stock, ETF, option, and crypto trading with API credentials, paper or live mode, and runnable Python examples.
 
-The Alpaca broker integration allows you to trade stocks, options, and cryptocurrencies through Alpaca Markets. This is one of the most popular brokers for algorithmic trading.
+The Alpaca broker integration allows you to trade stocks, options, and cryptocurrencies through Alpaca Markets. This is one of the most popular brokers for algorithmic trading. For brokerage-side endpoints, account rules, and rate limits, see the `Alpaca API documentation <https://docs.alpaca.markets/>`__.
 
 .. include:: _snippets/botspot_mcp_callout.rst
 
@@ -28,6 +28,13 @@ Multi-leg option order reads preserve the package and its individual contracts.
 Alpaca labels both with ``mleg``; LumiBot treats only the container with child
 legs as a package. Individual legs retain their underlying, expiry, strike,
 call/put and multiplier for subsequent quote reads and SmartLimit closes.
+
+Submitting a multi-leg package with ``submit_orders(legs, is_multileg=True)``:
+when every leg is a market order and no package ``price`` is given, LumiBot
+sends one market ``mleg`` order (time in force ``day``). A package ``price`` (or
+``order_type="limit"``, ``"credit"``, ``"debit"``) sends a limit ``mleg`` order,
+and a limit package without a price is refused before anything is sent.
+Alpaca must have the account approved for multi-leg options (options level 3).
 
 Alpaca market-data reads support stocks, options and crypto. Requests for futures,
 continuous futures, crypto futures, forex bases or indices raise ``ValueError``

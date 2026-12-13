@@ -48,6 +48,8 @@
 | `phases.simulation_seconds` | First trading iteration until the simulation loop ends. Includes provider waits. |
 | `phases.reports_seconds` | `backtest_analysis`: tearsheet, trades and indicator files, plots. |
 | `phases.uploads_seconds` | Waiting at the end for background shared-cache uploads to S3. |
+| `phases.simulation_cpu_seconds` | Process CPU seconds (all threads) during the simulation phase. Same CPU seconds but more `simulation_seconds` means a slower or busier machine, not more work. |
+| `machine.architecture`, `.cpu_count`, `.cpu_model` | The CPU the run used, for example `aarch64`, 2, `Arm Neoverse-V1`. No hostname or instance id. Compare benchmark runs only on the same `cpu_model`. |
 | `iterations.count`, `.total_seconds` | Trading iterations and the time inside `on_trading_iteration`. |
 | `iterations.slowest_seconds`, `.slowest_at` | The slowest iteration and its simulated time. That is usually a first chain or contract load. |
 | `providers[]` | One row per `source` and `asset_class`. |
@@ -65,7 +67,7 @@
 | `shared_bars_s3` | The S3 side of the same cache: GETs that found (hit) or did not find (miss) an object, and uploads. Cold runs also read S3 before each upload, to merge with other writers. |
 | `backtest_cache` | `BacktestCacheManager` (ThetaData and IBKR parquet files in S3). Counted only when the S3 backend is on. |
 | `alpaca_files` | Alpaca's per-window CSV files. Option keys always miss for picks: partial frames are never written. |
-| `alpaca_option_chains` | Alpaca's per-day option chain files. |
+| `alpaca_option_chains` | Alpaca's per-expiration-month option contract files (one count per month looked up). |
 
 ### Where the counters come from
 
@@ -88,7 +90,8 @@ To attribute new work, wrap a fetch in `backtest_telemetry.provider_scope(source
    - Many `requests` with few `rows`: the provider is being asked for nothing. Contracts that never traded are asked again on every run, because an empty answer is never cached.
    - Rate-limit or backoff seconds: the provider or the shared downloader lane is the limit, not LumiBot.
 3. **Check the cache rows.** A repeat run should show `misses` near 0 and provider `requests` near 0. Many misses on a repeat mean the cache is not reused. Look for a different credential scope, a cache folder that is not kept, or the S3 backend switched off.
-4. **If provider and cache time do not explain `simulation_seconds`, the time is LumiBot's own work.** `iterations.slowest_at` tells you where to look. Profile it:
+4. **Before blaming code, compare `simulation_cpu_seconds` and `machine.cpu_model` across the runs.** If two runs of the same strategy and data have about the same CPU seconds but different wall seconds, or ran on different CPU models, the difference is the machine. In November 2026 one futures minute benchmark took 104 s on one run and 144 to 164 s on later runs with the same work; a local A/B of both LumiBot versions on the same data did the same Python calls (203.3 million each) in the same CPU time.
+5. **If provider and cache time do not explain `simulation_seconds`, the time is LumiBot's own work.** `iterations.slowest_at` tells you where to look. Profile it:
 
    ```bash
    BACKTESTING_PROFILE=yappi python my_strategy.py
@@ -103,6 +106,8 @@ To attribute new work, wrap a fetch in `backtest_telemetry.provider_scope(source
 - **Counters that missed a cache.** `[REMOTE_CACHE][SUMMARY]` showed 0 for Alpaca because the shared bar cache talks to S3 itself. It now has `[SHARED_BARS][SUMMARY]`, and both feed this file.
 - **trades.html on long minute runs.** plotly copied the time axis once per line. It is now encoded once: about 4.5 s down to 1.3 s on a 12-month run.
 - **Option picks.** A delta pick reads only from the pick month, batched up to 100 contracts per request. Later lookups extend those contracts once. Chain listings are fetched once per run.
+- **Valuing held option legs (4.6.91).** Portfolio valuation looked up every held leg on every bar through `get_historical_prices` (one Bars object each, then a copy and filter in the broker). In the 4.6.90 profile of a two-year weekly QQQ spread it was 48% of the loop. Data sources may implement `recent_bar_arrays(asset, length, quote, timeshift, remove_incomplete_current_bar, _extend_history)`: the same rows as `get_historical_prices`, as (UTC ns stamps, opens, closes), or None to use the normal path. Alpaca backtests implement it for minute option bars, and `quotes_have_bid_ask(asset)` lets the broker skip a bid/ask check Alpaca's trade-only quotes can never pass. Guarded by `tests/backtest/test_option_valuation_array_marks_identical_results.py` (identical results, fewer Bars built).
+- **Single option contracts (4.6.90).** The first read of one contract (a nearest-strike pick, an order leg, a fill) used to load the whole window from the backtest start to its expiry: one monthly shared-cache partition per elapsed month, nearly all from before the contract was listed. A warm two-year weekly QQQ call spread on a 1-vCPU cloud task read 3,648 partitions (about 8 KB each); the profile showed S3 GET plus Parquet decode of those partitions as the top cost. The first read now uses the pick path (from the month a week before now). Guarded by `tests/backtest/test_alpaca_option_first_load_month_identical_results.py` (identical trade log and account values, first reads start in the lookup month).
 
 ## Regression guards (counts, never time)
 

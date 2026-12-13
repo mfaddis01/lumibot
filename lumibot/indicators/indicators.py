@@ -146,6 +146,33 @@ class IndicatorRow:
 class Indicators:
     """Per-strategy indicator accessor. See module docstring for usage."""
 
+    # Backtests calculate these built-in indicators once over the stored bar series and
+    # read the row of the current bar, instead of recalculating over the history on every
+    # bar. Every name is pinned by tests/test_indicators_call_cost.py, which compares this
+    # path with the per-bar calculation bar by bar; a name that fails there must be removed.
+    #
+    # Prefix-stable: row i depends only on rows 0..i, so when the bars seen so far are the
+    # leading rows of the stored series, row i of one whole-series calculation is the
+    # same number. (stoch and t3 fail this in pandas-ta-classic and are not listed.)
+    _WHOLE_SERIES_BUILTINS = frozenset({
+        "supertrend", "ema", "rsi", "atr", "macd", "adx", "bbands", "obv", "cci", "willr", "roc", "mom",
+        "wma", "donchian", "psar", "hma", "dema", "tema", "mfi", "rma", "aroon", "cmf",
+        "kama", "vwma", "stdev", "zscore",
+    })
+    # Window-stable: the input is the most recent ``_fallback_length`` bars, which no longer
+    # start at the first stored row. These either look at a fixed number of recent bars with
+    # exact arithmetic (highest/lowest, differences, weighted means) or forget their start
+    # (smoothing whose memory of the first bar has decayed to nothing over that many bars).
+    # Running totals (obv, cmf) and rolling sums (sma, bbands, cci, mfi, stdev) are not
+    # listed: their last digits depend on where the calculation started.
+    _WINDOW_STABLE_BUILTINS = frozenset({
+        "supertrend", "ema", "rsi", "atr", "macd", "adx", "rma", "dema", "tema", "willr", "roc", "mom",
+        "wma", "hma", "donchian", "aroon", "psar", "kama",
+    })
+    # Below this many visible bars the per-bar path runs: it is cheap there, and it owns
+    # the warm-up answers (None until an indicator has enough bars).
+    _WHOLE_SERIES_MIN_BARS = 500
+
     def __init__(self, strategy):
         self._strategy = strategy
         self._cache: dict = {}
@@ -153,6 +180,17 @@ class Indicators:
         # (asset, timestep, key, version, inputs, quote, exchange).
         self._streams: dict = {}
         self._fallback_length: int = 10_000
+        # Backtests: one calculation per stored series for prefix-stable built-ins.
+        self._whole_series: dict = {}
+        # Per-timestamp slice cache so multiple indicators called on the same bar
+        # reuse the validated causal prefix without re-slicing or re-validating df.
+        self._bar_slice_cache_now: Any = None
+        self._bar_slice_cache: dict = {}
+        self._store_df_cache: dict = {}
+        self._recorded_slice_keys: set = set()
+        # Fast asset->Data index for _stored_backtest_series (avoids O(N) store scans).
+        self._stored_data_index_key: Any = None
+        self._stored_data_index: dict = {}
 
     def __getattr__(self, name: str):
         if name.startswith("_"):
@@ -321,18 +359,21 @@ class Indicators:
         """
         if asset is None:
             self._cache.clear()
+            self._whole_series.clear()
             self._streams.clear()
             return
         asset_key = self._asset_key(asset)
         for key in [k for k in self._cache if k[0] == asset_key]:
             self._cache.pop(key, None)
+        for key in [k for k in self._whole_series if k[0] == asset_key]:
+            self._whole_series.pop(key, None)
         for key in [k for k in self._streams if k[0] == asset_key]:
             self._streams.pop(key, None)
 
     @property
     def cache_size(self) -> int:
         """Number of memoized indicator results currently held."""
-        return len(self._cache)
+        return len(self._cache) + len(self._whole_series)
 
     def validate_window(self, start, end):
         """Validate an inclusive, explicitly zoned historical calculation window."""
@@ -421,28 +462,58 @@ class Indicators:
         if (name == "sma" and custom_fn is None and window is None
                 and isinstance(length, int) and not isinstance(length, bool) and length > 0):
             history_length = length + int(kwargs.get("offset") or 0)
+        now = self._strategy.get_datetime()
+        if now != self._bar_slice_cache_now:
+            self._bar_slice_cache_now = now
+            self._bar_slice_cache.clear()
+            self._store_df_cache.clear()
+            self._recorded_slice_keys.clear()
         df = self._full_history(asset, timestep, quote=quote, exchange=exchange,
                                 required_length=history_length)
         if df is None or df.empty:
             self._record_consumed_input(asset, timestep, None, quote=quote)
             return None
-        if not isinstance(df.index, pd.DatetimeIndex) or not df.index.is_monotonic_increasing or not df.index.is_unique:
-            raise ValueError("Indicator history requires a unique, increasing DatetimeIndex.")
+        slice_key = (id(df), len(df))
+        cached_slice = self._bar_slice_cache.get(slice_key)
+        if cached_slice is not None and cached_slice[0] is df:
+            end, visible_df = cached_slice[1], cached_slice[2]
+        else:
+            if not isinstance(df.index, pd.DatetimeIndex) or not df.index.is_monotonic_increasing or not df.index.is_unique:
+                raise ValueError("Indicator history requires a unique, increasing DatetimeIndex.")
+            end = self._position_at(df.index, now) + 1
+            visible_df = df.iloc[:end]
+            self._bar_slice_cache[slice_key] = (df, end, visible_df)
         # Slicing OUTPUT cannot make an arbitrary calculation causal: negative
         # shifts, centered windows and custom functions can use later rows.
-        # Copy also prevents a custom function from mutating the provider cache.
-        now = self._strategy.get_datetime()
-        end = self._position_at(df.index, now) + 1
-        df = df.iloc[:end].copy()
+        # Copy only when a custom user function could mutate the provider frame;
+        # built-in read-only indicators never mutate df.
+        df = visible_df.copy() if custom_fn is not None else visible_df
         if window is not None:
             if df.index.tz is None:
                 raise ValueError("Indicator window history requires timezone-aware timestamps.")
             df = df.loc[(df.index >= window[0]) & (df.index <= window[1])]
         elif history_length is not None:
             df = df.iloc[-history_length:]
-        self._record_consumed_input(asset, timestep, df, quote=quote)
+        rec_key = None
+        if custom_fn is None and window is None and history_length is None:
+            rec_key = (id(visible_df), len(visible_df), self._asset_key(asset), str(timestep), self._asset_key(quote) if quote is not None else None)
+        if rec_key is None or rec_key not in self._recorded_slice_keys:
+            self._record_consumed_input(asset, timestep, df, quote=quote)
+            if rec_key is not None:
+                self._recorded_slice_keys.add(rec_key)
         if df.empty:
             return None
+        if name == "sma" and custom_fn is None and window is None:
+            fast_ok, fast_val = self._fast_sma(df, kwargs)
+            if fast_ok:
+                self._cache[key] = (None, fast_val)
+                return fast_val
+        if (name in self._WHOLE_SERIES_BUILTINS and window is None and history_length is None
+                and custom_fn is None):
+            located = self._stored_backtest_series(asset, df, quote=quote)
+            found, value = self._whole_series_value(key, name, kwargs, located, df)
+            if found:
+                return value
         digest = hashlib.sha256(pd.util.hash_pandas_object(df, index=True).values.tobytes()).hexdigest()
         data_tag = (tuple(df.columns), digest, custom_fn)
         cached = self._cache.get(key)
@@ -450,6 +521,194 @@ class Indicators:
             result = self._compute(df, name, kwargs, custom_fn)
             self._cache[key] = (data_tag, result)
         return self._at_current_bar(self._cache[key][1])
+
+    @staticmethod
+    def _fast_sma(df: pd.DataFrame, kwargs: dict) -> tuple[bool, Any]:
+        """Exact NumPy fast path for standard ``sma(length=N, offset=0)`` without Series/hash overhead."""
+        if not set(kwargs.keys()).issubset({"length", "offset"}):
+            return False, None
+        length = kwargs.get("length", 10)
+        offset = kwargs.get("offset", 0) or 0
+        if (
+            not isinstance(length, int)
+            or isinstance(length, bool)
+            or length <= 0
+            or not isinstance(offset, int)
+            or isinstance(offset, bool)
+            or offset < 0
+        ):
+            return False, None
+        if "close" not in df.columns or not df.columns.is_unique:
+            return False, None
+        mgr = getattr(df, "_mgr", None)
+        iget = getattr(mgr, "iget_values", None)
+        if callable(iget):
+            col_pos = int(df.columns.get_loc("close"))
+            arr = iget(col_pos)
+        else:
+            arr = df["close"]._values
+        if not isinstance(arr, np.ndarray) or arr.dtype.kind not in "iuf":
+            return False, None
+        n = len(arr)
+        needed = length + offset
+        if n < needed:
+            return True, None
+        stop = n - offset
+        window_arr = arr[stop - length : stop]
+        if window_arr.dtype.kind == "f" and np.isnan(window_arr).any():
+            return False, None
+        val = float(np.mean(window_arr, dtype=np.float64))
+        return True, (val if np.isfinite(val) else None)
+
+    _OHLCV = ("open", "high", "low", "close", "volume")
+
+    def _stored_backtest_series(self, asset, observed, *, quote=None):
+        """``(stored frame, position of the last observed bar)`` when ``observed`` is a run of
+        consecutive rows of a bar series stored for this backtest, else None.
+
+        Matched by content, not by how the bar size was spelled: same asset, the observed
+        first and last bars sit exactly ``len(observed) - 1`` rows apart in the stored
+        frame and carry the same prices there.
+        """
+        if not getattr(self._strategy, "is_backtesting", False) or observed is None or len(observed) < 2:
+            return None
+        broker = getattr(self._strategy, "broker", None)
+        data_source = getattr(broker, "data_source", None) if broker is not None else None
+        store = getattr(data_source, "_data_store", None) if data_source is not None else None
+        if not store:
+            return None
+        from lumibot.entities import Data
+
+        columns = [column for column in self._OHLCV if column in observed.columns]
+        if "close" not in columns:
+            return None
+        first_at, last_at, count = observed.index[0], observed.index[-1], len(observed)
+        store_sig = (id(store), len(store))
+        if self._stored_data_index_key != store_sig:
+            index_map: dict = {}
+            for stored_key, data_obj in list(store.items()):
+                if not isinstance(data_obj, Data):
+                    continue
+                stored_asset = stored_key[0] if isinstance(stored_key, tuple) else stored_key
+                stored_quote = None
+                if isinstance(stored_asset, tuple) and stored_asset:
+                    stored_asset, stored_quote = stored_asset[0], stored_asset[1] if len(stored_asset) > 1 else None
+                elif isinstance(stored_key, tuple) and len(stored_key) > 1 and hasattr(stored_key[1], "symbol"):
+                    stored_quote = stored_key[1]
+                a_key = self._asset_key(stored_asset)
+                index_map.setdefault(a_key, []).append((stored_asset, stored_quote, data_obj))
+            self._stored_data_index_key = store_sig
+            self._stored_data_index = index_map
+        candidates = self._stored_data_index.get(self._asset_key(asset), ())
+        for stored_asset, stored_quote, data_obj in candidates:
+            if stored_asset != asset or (quote is not None and stored_quote is not None and stored_quote != quote):
+                continue
+            stored = data_obj.df
+            if (stored is None or len(stored) < count or not isinstance(stored.index, pd.DatetimeIndex)
+                    or not stored.index.is_monotonic_increasing or not stored.index.is_unique
+                    or any(column not in stored.columns for column in columns)):
+                continue
+            try:
+                position = int(stored.index.searchsorted(last_at, side="left"))
+                start = position + 1 - count
+                if (position >= len(stored) or start < 0 or stored.index[position] != last_at
+                        or stored.index[start] != first_at):
+                    continue
+                stored_mgr = getattr(stored, "_mgr", None)
+                stored_iget = getattr(stored_mgr, "iget_values", None)
+                obs_mgr = getattr(observed, "_mgr", None)
+                obs_iget = getattr(obs_mgr, "iget_values", None)
+                if (
+                    callable(stored_iget)
+                    and callable(obs_iget)
+                    and stored.columns.is_unique
+                    and observed.columns.is_unique
+                ):
+                    same = True
+                    for column in columns:
+                        s_arr = stored_iget(int(stored.columns.get_loc(column)))
+                        o_arr = obs_iget(int(observed.columns.get_loc(column)))
+                        s0, s1 = float(s_arr[start]), float(s_arr[position])
+                        o0, o1 = float(o_arr[0]), float(o_arr[-1])
+                        if not (
+                            (s0 == o0 or (np.isnan(s0) and np.isnan(o0)))
+                            and (s1 == o1 or (np.isnan(s1) and np.isnan(o1)))
+                        ):
+                            same = False
+                            break
+                else:
+                    same = all(
+                        np.array_equal(stored[column].to_numpy()[[start, position]].astype(float),
+                                       observed[column].to_numpy()[[0, -1]].astype(float), equal_nan=True)
+                        for column in columns)
+            except (TypeError, ValueError):
+                continue
+            if same:
+                return stored, position
+        return None
+
+    def _whole_series_value(self, key, name, kwargs, located, observed):
+        """``(True, value)`` read from one calculation over the stored series, or ``(False, None)``.
+
+        ``observed`` is the input the per-bar path would calculate from and its last row is
+        the row read here, so no later bar can reach the answer. The per-bar path keeps
+        every case this cannot prove equal: few bars, options that move or fill values, an
+        input that is neither the leading rows of the stored series nor a full window of a
+        window-stable indicator, a result that is not one row per bar.
+        """
+        end = len(observed)
+        if located is None or end < 2:
+            return False, None
+        stored, position = located
+        start = position + 1 - end
+        if start != 0:
+            if end < self._WHOLE_SERIES_MIN_BARS or not (
+                name in self._WINDOW_STABLE_BUILTINS and end >= self._fallback_length
+            ):
+                return False, None
+        sizes = []
+        for option, setting in kwargs.items():
+            if option in {"offset", "fillna", "fill_method"} and setting:
+                return False, None
+            if isinstance(setting, bool) or setting is None or isinstance(setting, str):
+                continue
+            if not isinstance(setting, (int, float)) or not np.isfinite(setting):
+                return False, None
+            sizes.append(abs(float(setting)))
+        if start != 0 and sizes and end < 4 * max(sizes) + 100:
+            return False, None  # truncated window still near warm-up of a long setting
+        if start == 0:
+            # For an exact leading prefix (rows 0..position of stored), wait past indicator
+            # warm-up so None/NaN warm-up behavior remains owned by the per-bar path.
+            min_prefix = int(max(sizes) * 2 + 10) if sizes else 40
+            if end < min_prefix:
+                return False, None
+        cached = self._whole_series.get(key)
+        # Fast fingerprint without building a pandas Series via stored.iloc[-1].
+        mgr = getattr(stored, "_mgr", None)
+        iget = getattr(mgr, "iget_values", None)
+        if callable(iget) and stored.columns.is_unique:
+            last_vals = tuple(
+                str(iget(int(stored.columns.get_loc(c)))[-1])
+                for c in self._OHLCV
+                if c in stored.columns
+            )
+        else:
+            last = stored.iloc[-1]
+            last_vals = tuple(str(last.get(column)) for column in self._OHLCV)
+        fingerprint = (id(stored), len(stored), stored.index[0], stored.index[-1], last_vals)
+        if cached is None or cached[0] != fingerprint:
+            result = self._compute(stored.copy(), name, kwargs, None)
+            if not isinstance(result, (pd.Series, pd.DataFrame)) or len(result) != len(stored) or not result.index.equals(
+                    stored.index):
+                result = None
+            cached = (fingerprint, result)
+            self._whole_series[key] = cached
+        result = cached[1]
+        if result is None:
+            return False, None
+        row = result.iloc[position]
+        return True, (IndicatorRow(row) if isinstance(result, pd.DataFrame) else row)
 
     def _record_consumed_input(self, asset, timestep, frame, *, quote=None):
         normalize = getattr(self._strategy, "_sanitize_user_asset", None)
@@ -538,6 +797,8 @@ class Indicators:
             logger.debug("indicators: get_historical_prices fallback failed for %s: %s", asset, exc)
             bars = None
 
+        self._store_df_cache.clear()
+        self._stored_data_index_key = None
         df = self._read_store_df(data_source, asset, timestep, quote=quote)
         if df is not None:
             return df
@@ -549,6 +810,24 @@ class Indicators:
     def _read_store_df(self, data_source, asset, timestep, *, quote=None) -> pd.DataFrame | None:
         if data_source is None or getattr(data_source, "_data_store", None) is None:
             return None
+        now = self._strategy.get_datetime()
+        if now != self._bar_slice_cache_now:
+            self._bar_slice_cache_now = now
+            self._bar_slice_cache.clear()
+            self._store_df_cache.clear()
+            self._recorded_slice_keys.clear()
+        cache_key = (
+            id(data_source),
+            len(data_source._data_store),
+            self._asset_key(asset),
+            str(timestep),
+            self._asset_key(quote) if quote is not None else None,
+        )
+        cached = self._store_df_cache.get(cache_key)
+        if cached is not None:
+            raw_df, cached_len, sliced_df = cached
+            if len(raw_df) == cached_len:
+                return sliced_df
         data_obj = self._find_in_store(data_source, asset, timestep, quote=quote)
         if data_obj is None or not hasattr(data_obj, "df"):
             return None
@@ -563,9 +842,12 @@ class Indicators:
 
         if isinstance(data_obj, Data):
             _, visible_end, _ = data_obj._get_bars_row_bounds(
-                self._strategy.get_datetime(), length=len(df)
+                now, length=len(df)
             )
-            return df.iloc[:visible_end]
+            sliced = df.iloc[:visible_end]
+            self._store_df_cache[cache_key] = (df, len(df), sliced)
+            return sliced
+        self._store_df_cache[cache_key] = (df, len(df), df)
         return df
 
     def _find_in_store(self, data_source, asset, timestep=None, *, quote=None):

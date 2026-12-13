@@ -5,6 +5,8 @@ This module provides the core ProjectX API client and streaming functionality
 integrated into Lumibot's architecture based on the actual working Project X library.
 """
 
+import math
+import os
 import time
 import logging
 import threading
@@ -26,6 +28,20 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, message="websocke
 warnings.filterwarnings("ignore", category=DeprecationWarning, message="websockets.client.WebSocketClientProtocol is deprecated")
 
 logger = get_logger(__name__)
+
+def _configured_quote_wait() -> float | None:
+    """Seconds a short-lived read process waits for a live quote, or None for the normal wait.
+
+    A closed market sends one old snapshot and no update, so a quote read waits out its whole
+    budget and then returns that snapshot with its original time. Trading processes do not set
+    LUMIBOT_PROJECTX_QUOTE_WAIT_SECONDS and keep the normal wait.
+    """
+    try:
+        seconds = float(os.environ.get("LUMIBOT_PROJECTX_QUOTE_WAIT_SECONDS", ""))
+    except ValueError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
 
 # SignalR imports - will be imported when needed
 try:
@@ -378,6 +394,39 @@ class ProjectX:
             response = requests.post(url, headers=self.headers, **kwargs)
         return response
 
+    # ProjectX answers bursts with HTTP 429. Read calls wait and try again a few
+    # times (honoring Retry-After, capped so a strategy never stalls long).
+    # Order writes (place, modify, cancel) never use this: a write is sent once.
+    READ_RATE_LIMIT_ATTEMPTS = 3
+    READ_RATE_LIMIT_MAX_WAIT_SECONDS = 10.0
+
+    def _read_post(self, url, **kwargs):
+        attempts = self.READ_RATE_LIMIT_ATTEMPTS
+        response = None
+        for attempt in range(1, attempts + 1):
+            response = self._post(url, **kwargs)
+            if response.status_code != 429 or attempt == attempts:
+                return response
+            wait = float(attempt)
+            retry_after = (getattr(response, "headers", None) or {}).get("Retry-After")
+            try:
+                if retry_after is not None:
+                    wait = float(retry_after)
+            except (TypeError, ValueError):
+                pass
+            wait = max(0.0, min(wait, self.READ_RATE_LIMIT_MAX_WAIT_SECONDS))
+            self.logger.warning(
+                f"ProjectX rate limited (HTTP 429) on {url.rsplit('/', 2)[-2:]}; "
+                f"retry {attempt}/{attempts - 1} in {wait:.1f}s"
+            )
+            time.sleep(wait)
+        return response
+
+    @staticmethod
+    def _http_error(response):
+        reason = getattr(response, "reason", None) or ""
+        return f"HTTP {response.status_code} {reason}".strip()
+
     def account_search(self, only_active_accounts: bool = True) -> dict:
         """Returns a list of accounts for the user"""
         url = f"{self.base_url}api/account/search"
@@ -390,7 +439,7 @@ class ProjectX:
             self.logger.debug(f"API Request: POST {url}")
             self.logger.debug(f"Request Data: {payload}")
             
-            response = self._post(url, json=payload)
+            response = self._read_post(url, json=payload)
             
             self.logger.debug(f"Response Status: {response.status_code}")
             
@@ -401,7 +450,7 @@ class ProjectX:
             else:
                 self.logger.error(f"API request failed: {response.status_code} {response.reason}")
                 self.logger.debug(f"Error Response Text: {response.text}")
-                return {"success": False, "error": f"HTTP {response.status_code}"}
+                return {"success": False, "error": self._http_error(response)}
                 
         except requests.exceptions.RequestException as e:
             self.logger.error(f"Request error: {e}")
@@ -423,7 +472,7 @@ class ProjectX:
             self.logger.debug(f"API Request: POST {url}")
             self.logger.debug(f"Request Data: {payload}")
             
-            response = self._post(url, json=payload, timeout=10)
+            response = self._read_post(url, json=payload, timeout=10)
             
             self.logger.debug(f"Response Status: {response.status_code}")
             
@@ -432,13 +481,9 @@ class ProjectX:
                 position_count = len(result.get("positions", [])) if result.get("success") else 0
                 self.logger.debug(f"Retrieved {position_count} positions")
                 return result
-            elif response.status_code == 429:
-                self.logger.warning(f"Rate limited, retrying in 1 second...")
-                time.sleep(1)  # Wait 1 second for rate limit
-                return {"success": False, "error": "Rate limited"}
             else:
                 self.logger.error(f"API request failed: {response.status_code} {response.reason}")
-                return {"success": False, "error": f"HTTP {response.status_code}"}
+                return {"success": False, "error": self._http_error(response)}
                 
         except requests.exceptions.RequestException as e:
             self.logger.error(f"Request error: {e}")
@@ -463,7 +508,7 @@ class ProjectX:
             self.logger.debug(f"API Request: POST {url}")
             self.logger.debug(f"Request Data: {payload}")
             
-            response = self._post(url, json=payload, timeout=10)
+            response = self._read_post(url, json=payload, timeout=10)
             
             self.logger.debug(f"Response Status: {response.status_code}")
             
@@ -473,18 +518,27 @@ class ProjectX:
                 order_count = len(result.get("orders", [])) if result.get("success") else 0
                 self.logger.debug(f"Retrieved {order_count} orders")
                 return result
-            elif response.status_code == 429:
-                self.logger.warning(f"Rate limited, retrying in 1 second...")
-                time.sleep(1)  # Wait 1 second for rate limit
-                return {"success": False, "error": "Rate limited"}
             else:
                 self.logger.error(f"API request failed: {response.status_code} {response.reason}")
-                return {"success": False, "error": f"HTTP {response.status_code}"}
+                return {"success": False, "error": self._http_error(response)}
                 
         except requests.exceptions.RequestException as e:
             self.logger.error(f"Request error: {e}")
             return {"success": False, "error": str(e)}
     
+    def order_search_open(self, account_id: int) -> dict:
+        """Working orders of an account, whatever their age, in one request."""
+        url = f"{self.base_url}api/order/searchOpen"
+        try:
+            response = self._read_post(url, json={"accountId": account_id}, timeout=10)
+            if response.status_code == 200:
+                return response.json()
+            self.logger.error(f"API request failed: {response.status_code} {response.reason}")
+            return {"success": False, "error": self._http_error(response)}
+        except requests.exceptions.RequestException as e:
+            self.logger.error(f"Request error: {e}")
+            return {"success": False, "error": str(e)}
+
     def trade_search(self, account_id: int, start_timestamp: str, end_timestamp: str = None) -> dict:
         """Search for trades in an account - trades are ground truth for fills"""
         url = f"{self.base_url}api/trade/search"
@@ -504,7 +558,7 @@ class ProjectX:
             self.logger.debug(f"API Request: POST {url}")
             self.logger.debug(f"Request Data: {payload}")
             
-            response = self._post(url, json=payload, timeout=10)
+            response = self._read_post(url, json=payload, timeout=10)
             
             self.logger.debug(f"Response Status: {response.status_code}")
             
@@ -514,13 +568,9 @@ class ProjectX:
                 trade_count = len(result.get("trades", [])) if result.get("success") else 0
                 self.logger.debug(f"Retrieved {trade_count} trades")
                 return result
-            elif response.status_code == 429:
-                self.logger.warning(f"Rate limited, retrying in 1 second...")
-                time.sleep(1)  # Wait 1 second for rate limit
-                return {"success": False, "error": "Rate limited"}
             else:
                 self.logger.error(f"API request failed: {response.status_code} {response.reason}")
-                return {"success": False, "error": f"HTTP {response.status_code}"}
+                return {"success": False, "error": self._http_error(response)}
                 
         except requests.exceptions.RequestException as e:
             self.logger.error(f"Request error: {e}")
@@ -649,7 +699,7 @@ class ProjectX:
         }
         
         try:
-            response = self._post(url, json=payload)
+            response = self._read_post(url, json=payload)
             return response.json()
         except requests.exceptions.RequestException as e:
             self.logger.error(f"Error: {e}")
@@ -668,7 +718,7 @@ class ProjectX:
             import time
             time.sleep(0.05)  # 50ms delay between requests
             
-            response = self._post(url, json=payload, timeout=10)
+            response = self._read_post(url, json=payload, timeout=10)
             
             if response.status_code == 200:
                 try:
@@ -678,13 +728,9 @@ class ProjectX:
                     self.logger.error(f"JSON parsing error for contract {contract_id}: {json_error}")
                     self.logger.error(f"Raw response: {response.text[:200]}...")
                     return {"success": False, "error": "Invalid JSON response"}
-            elif response.status_code == 429:
-                self.logger.warning(f"⚠️ Rate limited on contract lookup, retrying...")
-                time.sleep(1)
-                return {"success": False, "error": "Rate limited"}
             else:
                 self.logger.error(f"Contract lookup failed: {response.status_code} {response.reason}")
-                return {"success": False, "error": f"HTTP {response.status_code}"}
+                return {"success": False, "error": self._http_error(response)}
                 
         except requests.exceptions.RequestException as e:
             self.logger.error(f"Error getting contract details: {e}")
@@ -717,7 +763,7 @@ class ProjectX:
         }
         
         try:
-            response = self._post(url, json=payload)
+            response = self._read_post(url, json=payload)
             result = response.json()
             
             if not result.get("success"):
@@ -731,7 +777,9 @@ class ProjectX:
                 return df
             
             # Convert timestamps
-            df["t"] = pd.to_datetime(df["t"], utc=True).dt.tz_convert("America/New_York")
+            # ProjectX mixes times with and without fractional seconds in one
+            # response; ISO8601 parses each value instead of inferring one format.
+            df["t"] = pd.to_datetime(df["t"], utc=True, format="ISO8601").dt.tz_convert("America/New_York")
             
             # Filter by date range
             df = df[
@@ -841,7 +889,22 @@ class ProjectXClient:
         self._orders_cache = None
         self._orders_cache_time = 0
         self._orders_cache_key = None
-        self._cache_ttl = 5  # 30 seconds cache
+        self._cache_ttl = 5  # seconds
+
+    def _drop_order_cache(self):
+        # A read right after an order write must see the write, not the list
+        # cached a moment before it (a cancel confirmed against the old list
+        # still showed the order working).
+        self._orders_cache = None
+        self._orders_cache_key = None
+
+    def search_open_orders(self, account_id: int) -> List[Dict]:
+        """Working orders of the account, whatever their age (Order/searchOpen)."""
+        response = self.api.order_search_open(account_id)
+        if response and response.get("success"):
+            return list(response.get("orders") or [])
+        detail = (response or {}).get("errorMessage") or (response or {}).get("error") or response
+        raise RuntimeError(f"ProjectX working orders unavailable: {detail}")
     
     def _refresh_auth_token(self):
         with self._auth_lock:
@@ -880,49 +943,82 @@ class ProjectXClient:
 
     def get_accounts(self) -> List[Dict]:
         """Get list of available accounts"""
-        # Use cached data if available and fresh
-        if (self._account_cache is not None and 
+        # Use cached data only if non-empty and fresh (never cache an empty accounts list).
+        if (self._account_cache and
             time.time() - self._account_cache_time < self._cache_ttl):
             self.logger.debug(f"🚀 Using cached account data")
             return self._account_cache
-        
+
         response = self.api.account_search()
         if response and response.get("success"):
             accounts = response.get("accounts", [])
-            self._account_cache = accounts
-            self._account_cache_time = time.time()
+            if not accounts:
+                self.logger.debug("ProjectX account_search returned empty active accounts list; retrying once")
+                time.sleep(0.5)
+                response = self.api.account_search()
+                if response and response.get("success"):
+                    accounts = response.get("accounts", [])
+                else:
+                    raise Exception(f"Failed to retrieve accounts: {response}")
+            if accounts:
+                self._account_cache = accounts
+                self._account_cache_time = time.time()
             return accounts
         else:
             raise Exception(f"Failed to retrieve accounts: {response}")
-    
+
     def get_preferred_account_id(self) -> int:
         """Get preferred account ID - use configured preferred account or highest balance"""
         accounts = self.get_accounts()
-        
-        if not accounts:
-            raise Exception("No accounts found")
-        
+
         self.logger.debug(f"Found {len(accounts)} accounts: {[acc.get('name', 'Unknown') for acc in accounts]}")
-        
+
         # First priority: Use specifically configured preferred account name
-        preferred_name = self.config.get("preferred_account_name")
+        raw_preferred = self.config.get("preferred_account_name")
+        preferred_name = str(raw_preferred).strip() if raw_preferred is not None else ""
         if preferred_name:
             self.logger.info(f"Looking for preferred account: {preferred_name}")
             for account in accounts:
-                if account.get('name') == preferred_name:
+                account_name = str(account.get("name") or "").strip()
+                if account_name == preferred_name:
                     account_id = account.get('id')
                     account_balance = account.get('balance', 0)
                     self.logger.info(f"✅ Using preferred account: {preferred_name} (ID: {account_id}, Balance: ${account_balance:,.2f})")
                     return account_id
-            
-            raise ValueError(f"Preferred account '{preferred_name}' was not found; no other account was selected")
-        
+
+            active_names = ", ".join(str(acc.get("name") or "Unknown").strip() for acc in accounts)
+            matched_inactive = None
+            try:
+                diag_response = self.api.account_search(only_active_accounts=False)
+                if isinstance(diag_response, dict) and diag_response.get("success"):
+                    for acc in diag_response.get("accounts") or []:
+                        if str(acc.get("name") or "").strip() == preferred_name:
+                            matched_inactive = acc
+                            break
+            except Exception as exc:
+                self.logger.debug(f"Diagnostic inactive account search failed: {type(exc).__name__}")
+
+            if matched_inactive is not None:
+                raise ValueError(
+                    f"Preferred account '{preferred_name}' is inactive or not tradable on ProjectX "
+                    f"(canTrade={matched_inactive.get('canTrade')}); active accounts: [{active_names}]. "
+                    "Update or reconnect your ProjectX account."
+                )
+
+            raise ValueError(
+                f"Preferred account '{preferred_name}' was not found among active accounts [{active_names}]; "
+                "no other account was selected. Update your saved preferred account name."
+            )
+
+        if not accounts:
+            raise Exception("No accounts found")
+
         # Fallback: Select account with highest balance
         selected_account = max(accounts, key=lambda x: x.get('balance', 0))
         account_id = selected_account.get('id')
         account_name = selected_account.get('name', 'Unknown')
         account_balance = selected_account.get('balance', 0)
-        
+
         self.logger.info(f"✅ Selected highest balance account: {account_name} (ID: {account_id}, Balance: ${account_balance:,.2f})")
         return account_id
     
@@ -1003,6 +1099,7 @@ class ProjectXClient:
         if side_int is None:
             raise ValueError(f"Invalid side: {side}")
         
+        self._drop_order_cache()
         response = self.api.order_place(
             account_id=account_id,
             contract_id=contract_id,
@@ -1018,6 +1115,7 @@ class ProjectXClient:
     
     def cancel_order(self, account_id: int, order_id: str) -> bool:
         """Cancel an order"""
+        self._drop_order_cache()
         response = self.api.order_cancel(account_id, int(order_id))
         return response and response.get("success", False)
     
@@ -1025,6 +1123,7 @@ class ProjectXClient:
                     limit_price: float = None, stop_price: float = None, trail_price: float = None) -> Dict:
         """Modify an existing order - definitely supported by ProjectX API"""
         # ProjectX certainly does support order modification
+        self._drop_order_cache()
         response = self.api.order_modify(
             account_id=account_id,
             order_id=order_id,
@@ -1104,6 +1203,7 @@ class ProjectXClient:
                    limit_price: float = None, stop_price: float = None, trail_price: float = None,
                    custom_tag: str = None, linked_order_id: int = None) -> dict:
         """Place an order for a contract - matches original ProjectX API"""
+        self._drop_order_cache()
         response = self.api.order_place(
             account_id=account_id,
             contract_id=contract_id,
@@ -1245,7 +1345,11 @@ class ProjectXClient:
 
     def get_market_quote(self, contract_id: str):
         self._ensure_auth_token()
-        return self.get_streaming_client().get_market_quote(contract_id)
+        stream = self.get_streaming_client()
+        wait = _configured_quote_wait()
+        if wait is None:
+            return stream.get_market_quote(contract_id)
+        return stream.get_market_quote(contract_id, timeout=wait)
 
     def close(self):
         if self.streaming is not None:
@@ -1262,6 +1366,7 @@ class ProjectXClient:
     
     def order_cancel(self, account_id: int, order_id: int) -> dict:
         """Cancel an order via high-level client; always return dict."""
+        self._drop_order_cache()
         try:
             response = self.api.order_cancel(account_id, order_id)
             # Underlying api.order_cancel returns dict (or False); normalize
@@ -1385,10 +1490,21 @@ def projectx_strategy_identity(strategy_name):
     return base64.urlsafe_b64encode(digest).decode('ascii')
 
 
-def build_unique_order_tag(order):
+def projectx_owner_identity(owner_id):
+    """Tag identity for a launcher-bound order owner (``Broker.order_ownership_id``).
+
+    A launcher that binds one stable instance value per running bot keeps
+    order ownership across restarts even when the strategy's display name
+    changes between code revisions.
+    """
+    return projectx_strategy_identity(f"owner:{owner_id}")
+
+
+def build_unique_order_tag(order, owner_id=None):
     """Generate (or normalize) a unique order tag.
 
-    Preserve a complete-name strategy identity and append a unique order suffix.
+    Preserve a complete-name strategy identity (or, when a launcher bound
+    ``owner_id``, that owner's identity) and append a unique order suffix.
     Explicit non-empty user tags remain unchanged.
     """
     try:
@@ -1405,7 +1521,9 @@ def build_unique_order_tag(order):
             unique_suffix = base64.urlsafe_b64encode(uuid.uuid4().bytes).decode('ascii').rstrip('=')
             # 32 owner characters + 22 random characters, plus the longest
             # BRK_ENTRY_ prefix, is exactly the provider's 64-character limit.
-            order.tag = projectx_strategy_identity(strat_part) + unique_suffix
+            identity = (projectx_owner_identity(owner_id) if owner_id not in (None, "")
+                        else projectx_strategy_identity(strat_part))
+            order.tag = identity + unique_suffix
     except Exception:
         # Silent; caller already logs on failure in original logic
         pass

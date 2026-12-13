@@ -1,5 +1,960 @@
 # Changelog
 
+## 4.6.123 - 2026-12-11
+
+### Added
+- AI model family aliases: ``default_model="gemini-pro"``, ``"claude-opus"``, ``"gpt"`` (and more) resolve to the family's current model, so a strategy keeps working when a provider retires a dated model id. Overridable with ``LUMIBOT_MODEL_ALIASES`` or ``set_model_aliases()``. New docs page: ``docsrc/agents_models.rst``.
+- A provider rejecting a retired model name now raises ``AgentModelUnavailableError`` naming the model and the alias to use; it is not retried.
+
+### Changed
+- Managed AI gateway: LumiBot accepts whatever model the gateway resolves (``resolvedModel``) or substitutes (``modelSubstitution``) and logs it once, instead of checking it against a hard-coded family list. Bots no longer stop with "inconsistent model resolution" for families LumiBot did not list (e.g. ``google/gemini-neon``, ``anthropic/haiku``) or when a pinned model is retired. A resolution from another provider is still rejected.
+- With your own provider key, family names such as ``google/gemini-pro`` now resolve to an exact model id instead of raising ``model_resolution_required``.
+
+## 4.6.122 - 2026-12-09
+
+### Added
+
+- **Docs "Run this bot in BotSpot" button A/B on AI example pages (`docsrc/_html/posthog.js`, `docsrc/_html/custom.css`, `docsrc/agents_example_*.rst`):**
+  - 14 AI example pages that have a matching BotSpot Marketplace listing now carry a hidden placeholder. PostHog flag `lumibot_docs_run_in_botspot_v1` is read only on those pages: the `button` arm shows a "Run this bot in BotSpot" button that opens that example's own listing (tagged `utm_content=run_in_botspot_button`), and the `control` arm leaves the page unchanged.
+  - Clicks send `lumibot_docs_run_in_botspot_click` with `listing_url`, `page_path` and `arm`. The challenge and destination link rewriters skip these links (`data-run-in-botspot="1"`).
+  - Tests: `tests/docs/test_run_in_botspot_ab.py`.
+
+### Fixed
+
+- **Alpaca market multi-leg packages no longer crash (`lumibot/brokers/alpaca.py`):**
+  - A strategy that builds plain market legs and calls `submit_orders(legs, is_multileg=True)` with no package price (for example option spreads with `smart_limits=False`) raised `ValueError: limit price is required for limit orders (multi-leg) on Alpaca.` because the package type defaulted to limit. It now sends one market `mleg` order with time in force `day`. Limit, credit, debit and priced packages are unchanged, and a limit package without a price is still refused before submission.
+  - Tests: `tests/test_alpaca_market_multileg.py`.
+- **Schwab internal cash `JOURNAL` transfer classification & sanitized sync observability (`lumibot/brokers/schwab.py`):**
+  - `Schwab._normalize_transaction_to_cash_event()` now classifies unambiguous pure-currency account-to-account cash `JOURNAL` transfers (such as `INTERNAL TRANSFER`, `ONLINE TRANSFER`, `CASH TRANSFER`, `JOURNALED FUNDS`, `JOURNAL TO/FROM ...`, `TRANSFER FUNDS TO/FROM ...`, `MONEYLINK`, and IRA/Roth contributions, distributions, rollovers, and conversions) as external cash flows (`deposit` / `withdrawal`, `is_external_cash_flow=True`) and recognizes state IRA tax withholding (`STATE INC TAX WHLD IRA` / `ST INC TAX WHLD IRA`) alongside `FED INC TAX WHLD IRA`, while keeping all strict safety rejections for unknown descriptions, in-kind security journals, non-`VALID` statuses, and corrections.
+  - `Schwab._read_cash_events(..., audit=True)` now logs a single PII-free warning with digit-redacted description signatures when unresolved transactions are skipped, instead of failing silently.
+
+## 4.6.121 - 2026-12-08
+
+### Added
+
+- **Fast Decision AI example strategies & Sphinx documentation (`lumibot/example_strategies/`, `docsrc/`):**
+  - Added 5 concise Fast Decision AI example strategies (`ai_fast_decision_stock_momentum_bot.py`, `ai_fast_decision_options_credit_spread_bot.py`, `ai_fast_decision_news_catalyst_bot.py`, `ai_fast_decision_hybrid_agent_gate_bot.py`, and `ai_fast_decision_kalshi_prediction_market_bot.py`), speed-optimized the crypto and TopstepX futures Fast Decision examples with Python setup pre-filters, bar cooldowns, and chart lines/markers, and expanded Sphinx documentation (`agents.rst`, `agents_decisions.rst`, `agents_examples.rst`, `agents_quickstart.rst`, `strategy_run_modes.rst`, and example pages).
+
+### Fixed
+
+- **Alpaca bracket/OTO/OCO order reading (`lumibot/brokers/alpaca.py`):**
+  - `_parse_broker_order()` now parses nested `legs` before finalizing `order_class`, reads Alpaca's canonical `type` field before the deprecated `order_type` alias (fixing `stop_limit` leg parsing and eliminating deprecation warnings), extracts optional `take_profit`/`stop_loss` exit prices when present, and safely downgrades legless or single-sibling `bracket`, `oto`, `oco`, and `mleg` broker responses (including leaf exit legs and un-nested historical orders) to `Order.OrderClass.SIMPLE` instead of raising `ValueError` in `Order.__init__`. Strategy-constructed bracket orders still require exit legs or exit prices.
+- **Gemini `/v1beta/decisions` wire format & refusal-safe `DecisionResult` accessors (`lumibot/components/agents/decisions.py`):**
+  - Updated `_build_gemini_request()` and `_parse_gemini_response()` to send ordered `criteria` lists on score questions and Gemini `/v1beta/decisions` typed content blocks (`{"type": "text", ...}`, `{"type": "image", "data": ..., "mime_type": ...}`, and `{"type": "image", "uri": ...}`), and normalized Gemini response `usage` and score `legend`/`probabilities` parsing.
+  - Added `DecisionResult.has_refusal` and an optional `default=` fallback argument on `DecisionResult.probability()`, `choice()`, and `score()` (preserving existing `ValueError`/`KeyError` behavior when omitted) so strategies do not crash when OpenAI `/v1/decisions` returns a partial `type="refusal"` answer on one question in a multi-question call, and added refusal guards across all 7 Fast Decision examples.
+- **AI agent warm-cache replay safety (`lumibot/components/agents/manager.py`):**
+  - Paired cached cold-run `tool_call` entries with their matching `tool_result` (by `call_id` or FIFO by `tool_name`) inside `AgentHandle._replay_cached_side_effects()` and skipped replaying calls whose result indicates pre-execution validation rejection or structured tool error while preserving the `private-purpose-audit-v1` invariant.
+
+## 4.6.120 - 2026-12-07
+
+### Fixed
+
+- **Live trading startup rate-limit storm & crash-to-zombie exit (`lumibot/strategies/_strategy.py`, `lumibot/data_sources/schwab_data.py`, `lumibot/strategies/strategy_executor.py`, `lumibot/traders/trader.py`):**
+  - `_update_cash_with_dividends()` now returns immediately in live trading (`not self.is_backtesting`) because live brokers credit dividends natively, eliminating the startup per-symbol historical-price HTTP storm across open equity positions (e.g. 100+ stock holdings exhausting Schwab's per-minute budget before iteration 1). `SchwabData.get_yesterday_dividends()` also returns an empty `AssetsMapping({})` with zero HTTP requests. Backtesting dividend accounting is unchanged.
+  - Unhandled live `on_trading_iteration` crashes (`_on_bot_crash()` -> `gracefully_exit()`) now set `stop_event`, record `executor.exception`, shut down APScheduler safely without self-joining the crashing worker thread, exit `_run_trading_session()` immediately instead of falling into a multi-hour `await_market_to_close()` zombie wait, and propagate the exception from `Trader._join_pool()` so process supervisors detect the failure cleanly.
+  - Live persistent-state backup now snapshots mutable `dict`/`set`/`list` containers and retries transient concurrent-mutation errors when async order callbacks update `self.vars` during an iteration backup.
+- **Order status `StrEnum` fidelity & multi-order cancel error surfacing (`lumibot/entities/order.py`, `lumibot/brokers/broker.py`):**
+  - `Order.status` now normalizes known status values (including plain strings such as `Broker.FILLED_ORDER`) into canonical `Order.OrderStatus` `StrEnum` members, preserving `.name` while remaining 100% backwards-compatible with string equality (`order.status == "fill"`), `str()`, `is_filled()`, and JSON serialization.
+  - `Broker.cancel_orders()` now waits for every cancel future, cancels all remaining orders even if one fails, logs per-order errors, and raises the resulting failure instead of silently swallowing broker HTTP errors.
+- **Schwab order lifecycle, cancel reconciliation, and market-data hardening (`lumibot/brokers/schwab.py`, `lumibot/data_sources/schwab_data.py`):**
+  - Added a staleness escape hatch for orders stuck in local `CANCELLING` when Schwab continues reporting `WORKING` across consecutive polls (`>= 3` polls or `>= 30s` with no `PENDING_CANCEL`/`CANCELED`), reverting local status to `NEW` (or `PARTIALLY_FILLED` when fills exist) with a warning so strategies can safely retry cancellation.
+  - Terminal `FILLED` snapshots whose full quantity was previously booked via `PARTIALLY_FILLED` snapshots now dispatch `on_filled_order` once without adding duplicate transactions or double-firing on repeated `FILLED` polls.
+  - `Schwab.cancel_order()` now reconciles authoritative `EXPIRED` and `REJECTED` snapshots on HTTP 400/409 responses (alongside `FILLED` and `CANCELED`) instead of leaving terminal orders stuck in `_new_orders`.
+  - `_reduce_schwab_order_snapshot()` now preserves terminal `Order.OrderStatus.EXPIRED` status instead of overwriting it to `ERROR`, and `_pull_broker_all_orders()` guards non-list HTTP 200 JSON payloads and returns `[]` with a warning.
+  - `SchwabData` now filters non-finite (`NaN`/`Inf`) numeric fields to `None` in `get_quote()`, `get_last_price()`, and `get_last_prices()`, and returns a falsy empty `Chains({})` (without caching it for 900s) when `callExpDateMap` and `putExpDateMap` are missing or empty.
+
+## 4.6.119 - 2026-12-07
+
+### Fixed
+
+- **Live persistent state no longer rewinds `self.vars` between iterations or drops `set`/`Chains` types (`lumibot/strategies/_strategy.py`, `lumibot/strategies/strategy_executor.py`):**
+  - Resident always-on live bots with persistent state enabled (`LUMIBOT_PERSISTENT_STATE_ENABLED=true`) previously reloaded `LUMIBOT_SCHEDULED_STATE_FILE` at the start of every `on_trading_iteration`, overwriting in-memory mutations written by `on_filled_order` / `on_partially_filled_order` / `on_canceled_order` / `on_error_order` between iterations (which could reset hedge guards and submit duplicate hedge orders for the same fill). State is now restored once per resident process at startup, order lifecycle callbacks immediately flush `self.vars` to persistent state under a re-entrant lock, Python identifier `set`s and `Chains` objects round-trip without degrading to `list`/`dict`, and legacy list-encoded sets auto-heal on restore when initialized as `set()`.
+- **Schwab option chains and `CANCELLING`-after-fill order reconciliation (`lumibot/data_sources/schwab_data.py`, `lumibot/brokers/schwab.py`):**
+  - `SchwabData.get_chains()` now returns an empty `Chains({})` instance (which remains equal to `{}` while providing `.calls()` and `.puts()`) on empty, rate-limited, or error paths instead of a plain `dict`.
+  - `_reduce_schwab_order_snapshot()` now restores terminal `FILLED` state and clears active order trackers when an order in `CANCELLING` or `PARTIALLY_FILLED` state already has its full quantity recorded and Schwab reports `FILLED`, and `cancel_order()` guards its `CANCELLING` status transition under the broker lock.
+
+## 4.6.118 - 2026-12-06
+
+### Fixed
+
+- **AI-strategy backtests no longer hold cash on every decision (`lumibot/components/agents/manager.py`, `lumibot/components/agents/skills/stock-trading/SKILL.md`):**
+  - On daily bars the trading agent treated the latest completed bar's close as a stale mark rather than a usable price, and treated empty news or macro research as a reason to hold, so many AI backtests never traded. In backtests only, the agent now decides and sizes on the last completed close, and missing research is disclosed instead of blocking a decision. Orders still fill at the next available price after they are sent, exactly as before; fill code and live prompts are unchanged. The scoped Turn-1 prompt stays under its 4,500-token cap.
+- **AI agents: account cash is no longer listed as a position (`lumibot/components/agents/manager.py`, `lumibot/components/agents/builtins.py`, `docsrc/agents_builtin_tools.rst`):**
+  - The agent's account snapshot, the post-fill backtest snapshot and `account_positions` counted the quote-currency cash line (for example 100,000 USD) as a position, while the snapshot text said "positions: none". Agents then said the account had no positions and were judged wrong (6 of 10 release evals on Dec 5 2026, also on 4.6.116). Cash now appears only as account cash; holdings in other currencies are still positions.
+
+- **ProjectX/TopstepX: a bot no longer takes over or cancels your own orders (`lumibot/brokers/projectx.py`, `docsrc/brokers.projectx.rst`):**
+  - At its first account read a strategy adopted every order on the account, so it listed orders you placed yourself as its own and `cancel_open_orders()` on stop or restart cancelled them (a resting take-profit was cancelled when a bot was updated). Now only orders the strategy already tracks or that carry its own tag belong to it; others stay live at the broker and are named once in the log, the same contract Schwab already follows.
+- **ProjectX/TopstepX: a throttled ES or NQ fill keeps its chart symbol (`lumibot/brokers/projectx.py`):**
+  - When a contract lookup hit a rate limit, the fallback named ES fills "EP" and NQ fills "ENQ" (the provider's internal roots), so the fill vanished from an ES or NQ chart. The fallback now maps those to the exchange root and learns the mapping from every successful contract read.
+  - When a launcher binds `Broker.order_ownership_id` (one stable value per running bot), new order tags carry that owner, so a restarted or revised bot finds its own resting stop and target even if its strategy name changed. Older name-based tags still match. Orders given an explicit custom `tag` are not recognized after a restart and are left live and named in the log.
+
+## 4.6.117 - 2026-12-05
+
+### Added
+
+- **BotSpot tips in local runs (`lumibot/components/agents/botspot_hint.py`, `lumibot/traders/trader.py`, `lumibot/strategies/strategy_executor.py`, `lumibot/cli.py`, `lumibot/tools/indicators.py`):**
+  - One-time tips where people get stuck on their own computer: what the BotSpot MCP is and how to connect it at startup, a tip when a live bot starts or crashes, a short summary after a CLI backtest, and one quiet footer line on the local tearsheet. Tips never show on BotSpot itself, in CI, or when opted out, and they never raise.
+  - The crash tip says only what is true today: an always-on bot on BotSpot that stops without its owner stopping it is started again automatically and its owner is emailed.
+  - Clearer setup messages: the missing BotSpot cloud key is an info tip instead of a warning, and the OpenAI Decisions API error says where to create a key.
+- **Broker order capabilities without a connection (`lumibot/brokers/broker.py`, `docsrc/brokers.order_support.rst`):**
+  - Added `Broker.order_capabilities(execution_mode=...)`, a class method that lists a broker's order types, order classes, multi-leg support and plain reasons with zero network calls. A platform can now tell before sending whether a broker supports an order, for example that TopstepX/ProjectX cannot hold an OCO bracket for a one-shot trade.
+  - Declared order support for Kalshi and Polymarket (market and limit only) and multi-leg limits for Bitunix and MetaMask.
+- **Docs challenge A/B test, off until its flag is launched (`docsrc/_html/posthog.js`, `docsrc/_html/custom.css`):**
+  - Added `lumibot_docs_challenge_ab_v1`. When PostHog returns its `control` or `challenge` variant, the docs skip `lumibot_docs_destination_ab_v1`, tag sales and AI Trading Bootcamp links with the new test (the `challenge` arm sends them to the free challenge), and show the AI Trading Bootcamp trailer after the first BotSpot MCP callout. While the flag returns nothing, the existing destination test runs unchanged.
+
+### Fixed
+
+- **TopstepX/ProjectX cancel and modify read one order, not 30 days (`lumibot/brokers/projectx.py`, `docsrc/brokers.projectx.rst`):**
+  - `ProjectX.set_order_read_markets(names)` makes each order read use the working orders plus history only since the oldest working or already-read order, and the confirm read after a cancel or modify is a fresh read. Before, a chart cancel or modify read 30 days of orders and trades twice (7 to 8 seconds on a busy Practice account). If the working-order read fails it falls back to the 30-day read.
+- **Discord account summary values (`lumibot/strategies/_strategy.py`):** position values apply the contract multiplier for options and futures and accept Decimal quotes. (PR #1345)
+- **Scheduled-state backup with date keys (`lumibot/strategies/_strategy.py`):** backing up `self.vars` no longer crashes on Timestamp or date dictionary keys. (PR #1211)
+- **Tradier and Schwab option symbols (`lumibot/tools/helpers.py`):** option strikes are rounded when building OCC symbols. (PR #1328)
+- **Polars detection in backtests (`lumibot/backtesting/backtesting_broker.py`):** a pandas frame is no longer mistaken for a polars frame on pandas versions that add `DataFrame.select`. (PR #1279)
+- **MetaMask/Hyperliquid prices above 99,999 (`lumibot/tools/metamask/venue.py`):** whole-number prices keep their value. (PR #1370)
+- **Phemex perpetual cancel and amend in Hedge mode (`lumibot/brokers/ccxt.py`, `docsrc/brokers.ccxt.rst`):**
+  - An order read back from Phemex's open-order list carries no hedge leg, so ccxt sent `posSide="Merged"` and a Hedge-mode account refused the cancel or amend with 20004 (`TE_ERR_INCONSISTENT_POS_MODE`); the order stayed open. On 20004 LumiBot now resends once in the other form (the order's own Long/Short leg, or `Merged` for a One-Way account) and remembers the leg. Other errors are not retried. Phemex numeric `posSide` values (1 Long, 2 Short) are also read on import.
+- **Kalshi keeps its documented error code on a failed write (`lumibot/tools/kalshi_client.py`):**
+  - `service_unavailable`, `internal_server_error`, `deadline_exceeded` and `order_already_exists` are kept on `KalshiAPIError.error_code` and named in the message, so an order write that fails with HTTP 5xx says which documented case it was. Provider messages and details are still never copied.
+- **ProjectX fills no longer vanish under rate limits (`lumibot/brokers/projectx.py`, `lumibot/tools/projectx_helpers.py`):**
+  - A filled order whose contract lookup failed (HTTP 429 or empty) is kept, using the `CON.F.<region>.<root>.<expiry>` contract ID pattern without caching the degraded result; fill volume, average price and timestamp are recovered from trades.
+  - An empty active-account list is retried once and never cached; a missing preferred account now says whether it is inactive and lists the active account names.
+- **Drift rebalancer values held options with the contract multiplier (`lumibot/components/drift_rebalancer_logic.py`, `docsrc/drift_rebalancer.rst`):**
+  - Preserve held option contract multipliers in drift valuation, preventing spurious drift and incorrect standard-contract resize orders. (PR #1225)
+- **Percentage trailing stops in backtests: corrected docs and regression tests (`docsrc/entities.order.rst`, `docs/BROKER_ORDER_SEMANTICS.md`, `tests/test_percentage_trailing_stop_ratcheting.py`):**
+  - Correct the backtesting 2% example to use `trail_percent=0.02` and document the directional rule: buy stops follow price decreases and sell stops retain their threshold on pullbacks. Regression tests cover every order side and both quote and OHLC fills; the ratchet fix itself shipped in an earlier release. (PR #1224)
+
+### Not in this release
+
+- The backtest decision-price prompt rule (15cd7005c) is held for 4.6.118 so it ships with its own real-model eval run. 4.6.117 has no agent prompt, skill or tool change.
+
+## 4.6.116 - 2026-12-02
+
+### Fixed
+
+- **Alpaca Point-in-Time Option Chains (`lumibot/backtesting/alpaca_backtesting.py`):**
+  - Filtered unborn mid-week daily expirations (such as SPY/QQQ/IWM Mon-Thu dailies that are only listed ~12 to 14 days before expiry) out of `AlpacaBacktesting.get_chains()` by probing up to 4 near-ATM contracts per expiration in 1 batched daily-bars request per month for multi-weekly/daily chains (`>= 6` expirations in the month) and caching first active trading dates in `.first_dates.json` (shared via S3 for finalized months, zero extra requests on standard weekly/monthly stocks).
+  - Hardened active-date caching with full month-end coverage validation, retryable backoff on transient probe errors, non-fatal `AlpacaOptionsDataPlanError` metadata fallback inside `get_chains()`, direct `pd.DataFrame` reads from `_data_store`, and serial fallback in `get_last_prices()` when speculative batch option prefetch fails.
+- **OptionsHelper Speed, Empty-Expiry Prefetch, Horizon Cache & Malformed-Leg Safety (`lumibot/components/options_helper.py`):**
+  - Hardened `execute_orders`, `calculate_multileg_limit_price`, and `check_spread_profit` against `None`, empty, or malformed option legs, quantities, and unrecognized directions before quote lookup or order submission.
+  - Seeded and jumped `_walk_strikes()` with DTE-bucketed observed Black-Scholes IV, and added full-expiry batched prefetch when both target-delta and ATM bands have zero priced strikes (bounding empty/unborn expiries to `<= 4` calls instead of `21+` while preserving sparse far-OTM strikes).
+  - Fixed `_expiration_horizon_cache` in `get_expiration_on_or_after_date()` so a cached non-fallback expiry that has fallen behind the advancing target date (`cached_expiry < dt`) is never returned on subsequent weeks.
+- **Bulk Option Prefetch & IV Smile Isolation (`lumibot/backtesting/backtesting_broker.py`, `lumibot/strategies/strategy.py`, `lumibot/backtesting/alpaca_backtesting.py`):**
+  - Anchored daily underlying IV fallback reads to the option reference trade timestamp, isolated speculatively prefetched neighbor strikes from the volatility-smile pool, and batch-prefetched multi-contract option quotes/last prices by expiration.
+
+## 4.6.115 - 2026-12-02
+
+### Added
+
+- **AI Agent 20x Backtest Engine Speedups (`lumibot/components/agents/tool_executor.py`, `pit_tool_cache.py`, `runtime.py`, `manager.py`, `builtins.py`, `skills.py`, `chatgpt_llm.py`):**
+  - Added `ParallelToolExecutor` for concurrent read-only tool fan-out while keeping mutating, browser, DuckDB-write, and custom-state tools strictly serialized.
+  - Added Turn-1 compact state snapshot injection so backtest agents receive a complete initial account snapshot without redundant opening account reads, compacted Turn-1 tool schemas/context (`<= 4,500` tokens), bounded tool responses, added tool-group scoping, and made pure-Python gating first-class.
+  - Added persistent SQLite WAL point-in-time (`PITToolCache`) disk cache for deterministic point-in-time tool reads across backtest runs.
+  - Added a generic per-tool circuit breaker for read-only tools, a bounded in-run `read_document` URL cache, and increased `read_document` page size (`16,000` default / `32,000` max chars).
+- **ChatGPT Subscription Provider & Connection Pooling for `self.agents.decide()` (`lumibot/components/agents/decisions.py`, `docsrc/agents_decisions.rst`):**
+  - Added `chatgpt/<model>` OAuth `/v1/responses` provider routing and HTTP keep-alive connection pooling to `self.agents.decide()`, preserving deterministic `AgentReplayCache` behavior.
+- **11-Domain Progressive-Disclosure ADK Skills & Deterministic Eval Journeys (`lumibot/components/agents/skills/`, `agent_eval_journeys/catalog.json`):**
+  - Expanded built-in ADK skills to 11 domains (`crypto-futures-trading`, `fast-ai-strategies`, `forex-trading`, `futures-trading`, `indicators-and-signals`, `prediction-markets`, `spot-crypto-trading`, plus deepened `references/` for `research-data` and `web-documents`).
+  - Added structured LumiBot journeys (`agent_eval_journeys/catalog.json`) and deterministic code-graded eval test suites covering anti-lookahead YouTube/news/filings, Turn-1 token/response bounding, parallel execution, PIT disk caching, circuit breakers, and multi-bar replay determinism.
+- **Clean Workflow Visuals & Complete Marketplace CTAs (`docs/assets/ai-agent-workflows/`, `docsrc/agents_example_*.rst`):**
+  - Added and updated all 6 clean title-only workflow diagrams (`ai-model-arena-bot.png`, `diamonds-in-the-rough-ai-turnaround-bot.png`, `fast-decision-crypto-futures-bot.png`, `finance-media-outlet-ai-bot.png`, `kalshi-prediction-market-bot.png`, `weekly-investor-views-vidiq-bot.png`).
+  - Added prominent top **View / Run on BotSpot Marketplace** CTA boxes and verified BotSpot Courses / AI Trading Challenge CTAs across all 21 `docsrc/agents_example_*.rst` pages.
+
+### Fixed
+
+- **Kalshi Point-in-Time Backtesting & Agent Display (`lumibot/backtesting/kalshi_backtesting.py`, `lumibot/data_sources/kalshi_data.py`, `lumibot/components/agents/builtins.py`, `runtime.py`):**
+  - Fixed point-in-time market discovery (including bounding `max_close_ts` for daily/weekly series), switched default historical data mode to production history, fixed metadata lookup, redacted settlement-era `updated_time` and `occurrence_datetime` prior to settlement to prevent look-ahead leakage, and fixed agent outcome display.
+- **Multi-Bar Warm Replay Cache Determinism (`lumibot/components/agents/manager.py`, `builtins.py`):**
+  - Normalized `AgentReplayCache` keys to ignore ephemeral decision/action UUIDs and marked `orders_wait_for_terminal` `replay_on_cache=True` so warm multi-bar backtest replays preserve exact sell-fill-before-buy ordering and hit 100% cache reuse.
+- **Trailing-Chunk JSON Parsing in ChatGPT Decisions (`lumibot/components/agents/decisions.py`):**
+  - Fixed `_parse_first_json_object` so ChatGPT `self.agents.decide()` responses containing trailing text or extra chunks parse the first JSON object cleanly without failing.
+- **Non-Dict Tool Error Payload Crash in `_derive_warnings` (`lumibot/components/agents/manager.py`):**
+  - Guarded `AgentHandle._derive_warnings` with `isinstance(raw_error, dict)` so tool results with string or non-dict `error` payloads no longer raise `AttributeError`.
+- **Generic Unpriced-Ticker Valuation Resilience (`lumibot/tools/unpriced_lookups.py`, `lumibot/strategies/_strategy.py`):**
+  - Kept valuing held symbols that stop being priceable during a backtest so stats and tearsheet export complete cleanly with zero hardcoded ticker aliases.
+- **Model Arena Contestant ID (`lumibot/example_strategies/ai_model_arena.py`, `docsrc/agents_example_model_arena.rst`):**
+  - Updated the Anthropic contestant identifier to `anthropic/claude-opus-5-5`.
+
+## 4.6.114 - 2026-12-01
+
+### Performance & Changed
+
+- **Alpaca Option Scan, Expiry Validation & Empty-Backfill Batching (`alpaca_backtesting.py`, `options_helper.py`):**
+  - Auto-batch sibling-strike scans on repeated same-expiry misses (`100` contracts per request instead of per-strike single-contract calls) while isolating speculative prefetches from loaded smile frames.
+  - Prefetch candidate expiry validation probes in a single batched `prefetch_option_bars` call in `OptionsHelper` before running per-expiry validation checks.
+  - Batch empty deep-OTM option backfills (`_backfill_option_frames`) and history reach-backs across sibling contracts sharing `loaded_from`.
+- **1-Minute Option, VIX & High-Trade-Count Hot-Loop Optimizations (`alpaca_backtesting.py`, `backtesting_broker.py`, `thetadata_backtesting_pandas.py`, `broker.py`, `options_helper.py`, `vix_helper.py`, `data_source.py`, `data.py`, `black_scholes.py`, `yahoo_helper.py`, `strategy.py`, `_strategy.py`, `safe_list.py`, `market_input_evidence.py`):**
+  - Added O(1) monotonic cursor lookup (`_search_stamps_cursor`), empty-frame short-circuit, pointer-identity option store key cache (`_fast_option_store_key`), and fast finite-float path in `AlpacaBacktesting`.
+  - Added array-backed `_leg_bar_open_now` sharing the `length=3` per-bar cache with `option_marks_for_valuation`, trade-only option `get_quote` fast path, session-bounds caching in `get_time_to_close`, and `np.searchsorted` / direct array OHLCV reads in `BacktestingBroker.process_pending_orders`.
+  - Added single-pass scalar `bs_iv_and_greeks`, private read-only formatted-frame & `searchsorted` caches in `YahooHelper`, half-day midpoint `Strategy.risk_free_rate` caching in backtesting, `VixHelper` NumPy `searchsorted` lookups, FIFO-aware `SafeList` with O(delta) `Broker._sync_bucket_filter_index`, and deferred batched `executemany()` flushes for `MarketInputEvidence.record_last_price`.
+  - Verified bit-for-bit identical fill and equity parity on offline 1M SPY+SPX Iron Condor (`92.02s -> 17.05s` profiled / `5.32s` unprofiled on 21 trading days; `117.74s` on 2-year 504-day 1M run) and `8.16x` speedup on 16,000+ trade backtests (`scripts/benchmark_boss_1m_iron_condor.py`).
+
+### Fixed
+
+- **IBKR Forex & Spot-Metal Conid Resolution (`lumibot/tools/ibkr_helper.py`):**
+  - Prefer `CASH` (and `CMDTY`, `CASH` for spot metals `XAU`, `XAG`, `XPT`, `XPD`), query pair notation first (`USD.JPY`, `XAUUSD`), verify base and quote currencies via inline symbols or `/info`, reject mismatched `STK`/`IND` contracts and identical base/quote pairs (`USD/USD`), and advance the persisted cache namespace to `forex:v2` (and negative-lookup version `v3`) so legacy poisoned `USD` stock conids never break Forex pairs.
+  - Treat candidate `/info` lookup errors as non-definitive and continue checking later valid candidates and search symbols without negative-caching transient failures.
+- **DST Transition Crash Safety (`lumibot/tools/helpers.py`, backtesting data sources, `data.py`, `vix_helper.py`):**
+  - Added `safe_tz_localize()` and `safe_tz_floor()` handling fall-back repeated hours (`AmbiguousTimeError`, preserving exact fold and never reading ahead) and spring-forward skipped hours (`NonExistentTimeError`), replacing unguarded `tz_localize` and `.floor(...)` calls across backtesting sources and helpers.
+- **Cache & Rollback Integrity (`lumibot/tools/yahoo_helper.py`, `lumibot/brokers/broker.py`, `lumibot/backtesting/market_input_evidence.py`):**
+  - Kept public `YahooHelper.format_df()` unmemoized so in-place caller DataFrame mutations never return stale cached values (retaining private read-only memoization strictly inside `_get_symbol_data_readonly`).
+  - Cleared tracked-order filter caches (`_invalidate_order_caches()`) whenever `_process_broker_synced_order` or `_apply_direct_order_observation` updates a multileg order's `asset` in place.
+  - Guarded `MarketInputEvidence.record_last_price()` against replayed already-committed observations after a failed `batch()` / deferred-commit rollback so `_observation_count` and sequence indexes remain exact.
+
+## 4.6.113 - 2026-11-30
+
+### Added
+
+- **Generic Prediction-Market Agent Tools (`lumibot/components/agents/builtins.py`):** Added `prediction_discover_markets`, `prediction_get_market`, `prediction_quote`, and `prediction_submit_order` under `BuiltinTools.prediction` (auto-enabled on prediction-market brokers/data sources such as Kalshi, auto-disabled on other brokers, backtest future-redaction safe, and honoring `allow_trading=True`).
+- **Fast Decision-Model Support (`lumibot/components/agents/decisions.py`, `AgentManager.decide`):** Added `self.agents.decide(model=..., evidence=..., questions=...)` supporting OpenAI Decisions API (`POST /v1/decisions`, `gpt-6-luna` with text, `input_json`, and images), Google Gemini Decisions API (`POST /v1beta/decisions`, `gemini-decision-1`), and BotSpot managed AI gateway routing, with typed `DecisionResult` / `DecisionAnswer` parsing (`predicate`, `choice`, `score`, `refusal`) and deterministic `AgentReplayCache` replay (`0.111 ms` p50 replay cache hit, `0.618 ms` p50 local overhead excluding network RTT).
+- **Generic Live Order-Approval Hook for All Bots (`lumibot/strategies/order_approval.py`, `strategy.py`, `_strategy.py`):** Added optional live-only `order_approval_handler` and `LUMIBOT_TRADE_APPROVAL_MODE=require_approval` (`LUMIBOT_TRADE_APPROVAL_URL`, `LUMIBOT_TRADE_APPROVAL_TOKEN`, `LUMIBOT_TRADE_APPROVAL_API_KEY`, `LUMIBOT_TRADE_APPROVAL_POLL_TIMEOUT_SECONDS`) intercepting live `Strategy.submit_order` / `Strategy.submit_orders` for both Python and AI strategies with `AWAITING_APPROVAL` staging, rejection/expiration handling, fail-closed staging errors, and automatic bypass in backtesting (default `auto` = zero behavior change).
+- **6 New Short AI Strategy Examples & Uniform Workflow Diagrams (`lumibot/example_strategies/`, `docsrc/`):**
+  - `ai_diamonds_in_the_rough.py` (open-ended turnaround discovery with zero hardcoded tickers)
+  - `ai_weekly_investor_views_vidiq.py` (weekly investor sentiment across web, news, and YouTube/social trends with optional vidIQ MCP plug-in)
+  - `ai_model_arena.py` (head-to-head GPT, Gemini, Claude, and Grok benchmark template)
+  - `ai_kalshi_prediction_bot.py` (24/7 Kalshi prediction-market mispricing bot)
+  - `ai_fast_decision_crypto_futures_bot.py` (sub-second `self.agents.decide()` 24/7 Alpaca crypto & TopstepX MNQ bot)
+  - `ai_fast_decision_topstepx_futures_bot.py` (sub-second `self.agents.decide()` regular CME E-mini `ES`/`NQ` TopstepX futures bot demonstrating `choice`, `predicate`, and `score` outputs with single-contract risk caps)
+  - Updated Nancy Pelosi copy-trading example and docs to clearly reflect full **Stocks & Options** coverage (calls and puts, not narrowed to calls only).
+- **Doubled LumiBot Agent Eval Catalog (`42 -> 84` Real Deterministic Code-Graded Evals, `agent_eval_cases/`):**
+  - Added `agent_eval_cases/HOW_TO_WRITE_EVALS.md` and mandatory eval governance in `AGENTS.md`.
+  - Expanded the real-model eval suite across all asset classes and edge cases: Stocks (splits/dividends, short/margin rejection, duplicate working-order guard, wide-spread limit discipline, extended-hours caps, multi-ticker rotation, sector diversification), Options (0DTE naked-short refusal, spread roll close-first, missing bid/ask refusal, delta-neutral IV/Greeks check, 100x contract-multiplier cap), Futures (`CONT_FUTURE`, TopstepX `ES`/`NQ` tick & multiplier sizing, contract roll awareness, CME daily maintenance break hold, protective exit flatten), Crypto (fractional sizing, 24/7 weekend execution, perp funding/leverage caps, base/quote tuple identity), Prediction Markets / Kalshi (discovery/quote/order, YES/NO netting, limit bounds, illiquid orderbook skip, settlement-rules mismatch skip, backtest outcome redaction), Fast Decisions (`predicate`, `choice`, `score`, multimodal, `AgentReplayCache`, refusal fallback), Multi-Agent Teams & Attention (risk-manager veto, researcher->trader handoff, stale watch cleanup), Live Order Approval Hook (`AWAITING_APPROVAL`, rejection, backtest bypass), and Research/Web Documents (point-in-time metadata honesty, verbatim timezone offsets, prompt-injection defense).
+- **Docs Completeness Audit, Marketplace CTAs & SEO / PostHog A/B Routing (`docsrc/`, `llms.txt`):**
+  - Added dedicated Sphinx pages `agents_decisions.rst`, `live_order_approval.rst`, and `brokers.kalshi.rst`; brought built-in agent tool docs to 90/90 and `Strategy` methods/properties to 100% coverage; updated `llms.txt`.
+  - Added prominent top BotSpot Marketplace CTAs across AI example pages, Citadel/Dalio Regular vs. Leveraged variant tables, and mobile CTA layout fixes (`docsrc/_html/custom.css`).
+  - Added Top-12 CCXT exchange index links (`docsrc/brokers.rst`), higher-CTR broker page titles for Schwab, ProjectX, and Tradier, and `lumibot_docs_destination_ab_v1` PostHog destination A/B routing (`docsrc/_html/posthog.js`).
+
+### Performance & Changed
+
+- **Google ADK 2.15.1 Upgrade & Parallel Tool Execution (`setup.py`, `runtime.py`, `manager.py`, `.github/workflows/`):**
+  - Upgraded `google-adk[extensions]` requirement to `>=2.15.1,<3.0.0` (with Python 3.10 compatibility marker) and updated CI/release/agent-eval workflows to Python 3.11.
+  - Enabled ADK `ToolThreadPoolConfig(max_workers=8)` on `RunConfig` and removed coarse `_shared_state_lock` serialization from concurrent-safe read-only tools while keeping mutating, DuckDB-write, browser, and custom `self.vars` tools strictly serialized with thread-safe tool caching and audit journaling.
+- **Built-In Agent Skill Compression (`lumibot/components/agents/skills/*/SKILL.md`):** Compressed all 4 built-in skills from `92,759` bytes to `31,492` bytes (`-66.0%`) while preserving and reinforcing execution, spread-quality (`spread_pct`), short-leg assignment, interim buying-power, and contract-vs-underlying Greeks safety rules.
+- **Managed AI Gateway Output Cap (`lumibot/components/agents/managed_gateway.py`):** Raised gateway output token ceiling to `200,000` (with safe model-bound clamping) so frontier models with 128k output limits do not fail HTTP 400.
+- **Clean Omitted `task_prompt` (`runtime.py`, `manager.py`):** Normalized omitted/whitespace `task_prompt` across `AgentHandle.run(context=...)`, `run_if_triggered`, `run_batch`, and `run_together` so standing instructions in `system_prompt` are not duplicated.
+
+### Fixed
+
+- **Gemini 4+ ThinkingConfig & Boundary-Aware Model Prefixes (`lumibot/components/agents/runtime.py`):** Extended `_maybe_build_gemini_thinking_planner` to enable native `BuiltInPlanner(thinking_config=ThinkingConfig(include_thoughts=True))` for `gemini-3*`, `gemini-4*` (`gemini-4-neon`, `gemini-4-argon`), and future `gemini-<N>` (`N >= 3`) thinking models while excluding specialized non-thinking endpoints (`gemini-decision-*`, `gemini-embedding-*`), fixed boundary-aware model prefix matching, and registered `gemini-4` context limits.
+- **Backtest Quote Timestamps (`lumibot/components/agents/builtins.py`):** Stripped future wall-clock quote timestamps during historical backtests.
+
+## 4.6.112 - 2026-11-30
+
+### Backtesting Speed & Reliability (Futures, Forex, Multi-Symbol Alpaca, & Options)
+- **Continuous Futures & Futures Calendar Fast-Cover (`ibkr_helper.py`, `routed_backtesting.py`):** Added CME/US futures weekend (`Friday 17:00 ET` to `Sunday 18:00 ET`) and daily maintenance break (`17:00` to `18:00 ET`) session-edge handling to `frame_covers_requested_window()`, fixed `has_coarser_loaded` 1-minute skip to use value equality (`==`) and inspect `_data_store` (eliminating multi-minute `1-minute` IBKR downloads during `5-minute` continuous futures backtests), and cached `existing_df`-bounded `_verified_fast_cover` so intraday futures loops skip repeated calendar walks (`9.15 s -> ~0.02 s`).
+- **Forex & Spot Metals Speed & Break Accuracy (`ibkr_helper.py`, `routed_backtesting.py`):** Added `has_coarser_loaded` 1-minute skip for `forex` when a coarser intraday series (`hour`, `15minute`) is already loaded (cutting `1H` Forex backtests from `~1 hour` of 1-minute paging down to seconds) and gave spot metals (`XAU`, `XAG`, `XPT`, `XPD`) their accurate `60-minute` daily maintenance break (`17:00` to `18:00 ET`).
+- **Multi-Symbol Alpaca Pre-IPO / Empty-Symbol Resilience (`alpaca_backtesting.py`):** Added `AlpacaSymbolHistoryUnavailable` with per-run negative caching so querying a pre-IPO, delisted, or inactive stock/crypto ticker returns `None` cleanly (logged once) instead of crashing the entire multi-symbol backtest with `RuntimeError: Unable to fetch historical prices during backtest: No data fetched for ...`.
+- **Multi-Leg Option Bundle Packing (`alpaca_history.py`):** Lowered opportunistic expired `option_bar_bundle` packing threshold from `8` to `2` contracts so vertical spreads and 4-leg Iron Condors pack and reuse monthly S3 bundles.
+
+## 4.6.111 - 2026-11-30
+
+### Performance & Reliability
+
+- **Options & Shared Cache (`backtest_cache.py`, `shared_bar_cache.py`, `alpaca_history.py`, `backtesting_broker.py`):**
+  - Overlapped primary `get_object` with fallback `head_object` in `_FallbackReadClient` so `fallback_prefer_larger` reads finish in 1 S3 round-trip instead of 3 sequential calls (measured `-18.2 s` on 1-month Dev options profile).
+  - Replaced repeated `PosixPath.resolve()` syscalls in `BacktestCacheManager.remote_key_for()` with a cached root prefix fast path (measured `8.28 s -> ~0.002 s` across 349 lookups on Fargate).
+  - Replaced `pq.read_table(BytesIO)` (`ParquetDataset`) with direct `pq.ParquetFile(BytesIO).read()` and cached local directory creation in `shared_bar_cache.py`.
+  - Opportunistically populate expired `(root, YYYY-MM, timestep)` `option_bar_bundle` Parquet files on multi-contract Alpaca fetches so subsequent runs hit 1 S3 GET instead of hundreds.
+  - Hoisted `option_price_estimate` import out of the per-bar `option_marks_for_valuation` loop.
+- **Futures (`routed_backtesting.py`, `ibkr_helper.py`):**
+  - Added a monotonic forward-clock fast-cover check in `_IbkrRoutingAdapter.update_pandas_data()` before session-calendar walks (eliminating ~11,500 redundant `_futures_history_start_for_bars` calls and `-11.7 s` on 2-week 5M futures).
+  - Fetch multi-segment `cont_future` contract windows concurrently via `ThreadPoolExecutor` while preserving exact deterministic stitching order.
+- **All Intraday Backtests (`market_input_evidence.py`):**
+  - Replaced `DatetimeIndex.is_unique` hash-table checks on sorted bar frames with O(N) NumPy `int64` monotonicity checks.
+- **AI Strategies (`components/agents/manager.py`):**
+  - Added per-simulation-bar `backtest_bar` memoization for read-only market/option/indicator tools shared across multi-agent committees (strictly bypassed in live trading and when `table_name` is passed).
+
+### Fixed
+
+- Phemex scoped open-order reads and stale catalog tolerance (`lumibot/brokers/ccxt.py`): honor `set_order_read_markets(...)` even when a live stream is attached so single-order cancel/modify operations query only the named market instead of scanning all ~700 Phemex markets via `_bootstrap_phemex_orders()`, and skip delisted/stale catalog symbols returning Phemex code `10500` (`Failed to find symbol`) during multi-market scans so one stale market never aborts account order sync.
+- Route `Strategy.get_quote(option)` through `BacktestingBroker.get_quote()` in backtests (with `raw_quote.price` fallback) so trade-only Alpaca option feeds return calibrated synthetic `{bid, ask}` spreads for `SMART_LIMIT` orders.
+- Explicitly tag `SMART_LIMIT` fills backed by synthetic option quotes as `_price_source = "estimated_smart_limit"` and record `"estimated"` fill provenance so estimated quotes are never presented as real NBBO quotes.
+- Added a non-intrusive diagnostic counter (`_past_bar_fallback_count` + one-time `[FILL_DIAG]` log) on the `past_bars.iloc[-1:]` execution fallback path (zero change to fill behavior).
+- Prune orphan `_agent_runtime_state` in scheduled state backups when a strategy revision registers no AI agents, preserving all user `self.vars`.
+- Deduplicate mutually exclusive OCO/bracket exit legs (`dependent_order` pairs) in `Broker.resolve_option_order_intent()`.
+- Documented `cls` (MOC), `opg` (MOO), and synthetic option quote provenance in `docsrc/backtesting.how_orders_fill.rst`.
+- Isolate `lumibot` logger level in `test_backtest_env_override_logging.py` against prior `BACKTESTING_QUIET_LOGS=true` xdist tests.
+
+## 4.6.110 - 2026-11-30
+
+### Fixed
+
+- IBKR advancing-tail empty-response exponential backoff (`lumibot/tools/ibkr_helper.py`): prevents rolling-window backtests (such as hourly XAU/USD runs) from polling the downloader thousands of times over 4+ hours when IBKR repeatedly returns empty history payloads; resets automatically when real bars resume.
+- Live broker tracked-order index resilience (`lumibot/brokers/broker.py`): handles in-place `order.identifier` mutations (such as Alpaca `_modify_order`) without losing order lookup while keeping `O(1)` lookup on backtesting brokers.
+- Evict stale `_last_frame_obs` references whenever `MarketInputEvidence._prefix_states` evicts a stream.
+- Treat missing per-symbol coverage bounds in `option_bar_bundle` as a cache miss on bounded start/end queries so partial bundles fall back cleanly to the provider.
+- Prevent `cls`/`opg` auction market orders from being bypassed by mid-session bid/ask quote-fill shortcuts.
+
+## 4.6.109 - 2026-11-30
+
+### Performance & Added
+
+- O(1) tracked order index (`broker.py`, `safe_list.py`), non-fsyncing SQLite memory spool + `deferred_commits()` (`market_input_evidence.py`, `strategy_executor.py`), exact NumPy `_fast_sma`, per-bar slice reuse, and lazy `polars`/`apscheduler` imports.
+- Calibrated synthetic option `{bid, ask}` estimator (`option_price_estimate.py`, `backtesting_broker.py`) for trade-only option feeds (real NBBO quotes always take precedence unchanged).
+- Bundled expired-option Parquet cache (`option_bar_bundle.py`, `alpaca_history.py`), live-parity `cls`/`opg` order support, opt-in AI primitives (`replay_scope="research"`, `run_if_triggered`, `run_batch`), DST fall-back safe `tz_localize`, and Polars `with_columns` guard.
+- Note: existing backtest fill-timing rules were preserved unchanged from `4.6.108` (`past_bars.iloc[-1:]` fallback retained pending explicit fill-rule approval).
+
+## 4.6.108 - 2026-11-28
+
+### Fixed
+
+- Reverted: 4.6.107's change to crypto and perpetual daily market-order fills was wrong. 4.6.107
+  filled a daily 24/7 market order at the open of the UTC day already open at the order time, a
+  price from before the order (for an order at 00:00 New York, four hours earlier). LumiBot's
+  fill contract is that an order fills at the next available price after the order time, so the
+  order fills at the next bar's open again, exactly as in 4.6.106. Do not use 4.6.107.
+- Kept from 4.6.107: a strategy never reads an unfinished UTC day's high, low or close on crypto
+  and perpetual daily bars, a request for N daily bars returns N finished bars, and stock, index,
+  futures and option daily reads are unchanged. Order fill reads (the broker's own reads) are now
+  kept apart from strategy reads, so fills are identical to 4.6.106 for every asset class.
+
+### Added
+
+- `tests/test_backtest_fill_timing_invariants.py`: for every offline data source (PandasData,
+  ThetaData pandas, routed non-IBKR, routed public crypto), stocks and crypto, minute, hour and day
+  bars: an order never fills before its time and a market order fills at the open of the first bar
+  opening at or after the order; a strategy never reads a bar that has not ended. Pre-existing gaps
+  are listed as strict expected failures: daily stock orders placed during the session fill at that
+  day's open, and minute orders placed after the last bar of a session fill at that bar's open.
+- Docs: "How backtest orders fill: always the next price after the order" in
+  docsrc/backtesting.how_orders_fill.rst.
+
+
+## 4.6.107 - 2026-11-28
+
+### Fixed
+
+- Backtests, crypto and perpetual daily bars (routed sources: public, Binance, Bitunix, CCXT):
+  a daily bar could be returned before its UTC day ended, with that day's full high, low and
+  close (look-ahead). Two causes: every read after the first took a cached slice that skipped the
+  unfinished-day cut, and the cut itself used the New York calendar, which kept the still-forming
+  UTC day from New York midnight until that evening and labeled each bar one day early. Daily
+  bars of 24/7 assets are now returned only once their UTC day has ended, labeled at the time the
+  day opened; the cached read applies the same cut as the first read for those daily bars.
+  A request for N daily bars returns N finished bars (it returned N - 1). A market order in a
+  daily 24/7 backtest fills at the open of the UTC day open at the order's time; it used the next
+  day's open. (This fill change was wrong and is reverted in 4.6.108.) Existing crypto results
+  change: a strategy no longer sees the day's close in advance. Stock, index, futures and option daily bars are unchanged. Found when a perpetual short
+  was sized from a close 5% below the price at that minute and refused for margin.
+
+## 4.6.106 - 2026-11-28
+
+### Fixed
+
+- CCXT: `set_order_read_markets` also takes a bare base symbol ("BTC", the way a crypto order row
+  names its asset) and reads every active market of that base. Before, a bare symbol was refused,
+  so readers fell back to scanning every market; on Phemex (about 700 markets) cancelling an order
+  failed with 39995 "Too many requests". Found on the Phemex testnet.
+
+## 4.6.105 - 2026-11-28
+
+### Fixed
+
+- CCXT history: asking for more bars than an exchange has (a daily chart of a perpetual listed 235
+  days ago asked for 530) widened the lookback until the start was before 1970, and Phemex
+  rejected that request, so the read failed instead of returning the bars that exist. The widened
+  start now stops at the first Bitcoin block (2009-01-03); the read reports how many bars exist.
+
+## 4.6.104 - 2026-11-28
+
+### Fixed
+
+- Phemex: limit orders with time in force GTC, IOC or FOK were refused with 39999 "Error in place
+  spot order" (or "Error in place order" for contracts). CCXT passes `timeInForce` to Phemex
+  unchanged, and Phemex only accepts its own words. LumiBot now sends GoodTillCancel,
+  ImmediateOrCancel, FillOrKill or PostOnly. Checked on the Phemex testnet.
+- Phemex: the account read no longer fails when Phemex answers 39108 "Currency not supported." for
+  a settlement wallet the account does not have (the testnet lists a USD contract but has no USD
+  wallet). That wallet is skipped with a warning; other errors still raise.
+
+## 4.6.103 - 2026-11-28
+
+### Fixed
+
+- Backtests: the benchmark comparison line can no longer fail or stall a finished backtest. It is
+  read with a bounded wait (`LUMIBOT_BENCHMARK_WAIT_SECONDS`, default 120 seconds); a slow,
+  failing or empty benchmark leaves the line empty, logs why and adds `benchmark_unavailable`
+  to the results. Before, a data source that raised while reading benchmark bars failed the run,
+  and a slow benchmark history read could hold the end of a backtest for many minutes.
+
+- ProjectX (TopstepX and other firms): read calls (account, positions, orders, trades, contract
+  lookups, history bars) now wait and try again up to two more times when ProjectX answers
+  HTTP 429 Too Many Requests, honoring `Retry-After` and waiting at most 10 seconds. Before, the
+  first account lookup failing with 429 left the bot with no account and the error said only
+  "no account ID available". Order place, modify and cancel are still sent exactly once. When the
+  account lookup still fails, the error now carries the real reason (for example
+  "HTTP 429 Too Many Requests"). Tests: `tests/test_projectx_rate_limit.py`.
+
+### Added
+
+- Schwab: several bots on one Schwab login no longer fight over the one order stream Schwab
+  allows per login. When Schwab refuses the stream (streamer code 12) or three sessions in a row
+  end within a minute, the bot logs one plain warning, keeps trading, checks its own working
+  orders every `SCHWAB_ORDER_POLL_SECONDS` (default 2 s, no requests when idle) and retries the
+  stream every 10 minutes. Before, each bot reconnected with backoff forever (about 60 logins in
+  10 minutes for two bots) and fills could wait for the 30-second healing poll.
+  Tests: `tests/test_schwab_stream_connection_limit.py`, `tests/test_schwab_shared_login_replay.py`.
+- Result parity gate for the test suite: `tests/test_backtest_result_parity_gate.py` runs four
+  small deterministic backtests on the CSV files in `data/` (daily stock crossover, monthly
+  five-ETF rebalance, minute limit entry with OCO exits on a stock and on a future) with no
+  network, and fails when any fill, the per-iteration portfolio value or the final value differs
+  from `tests/backtest_parity/baselines.json`. A speed change that alters results now fails before
+  release. About 3 seconds. Regenerate the baselines only for a proven accuracy fix
+  (`LUMIBOT_UPDATE_PARITY_BASELINES=1`), and say why in the commit.
+
+## 4.6.102 - 2026-11-27
+
+### Fixed
+
+- Backtests with a routing map in `BACKTESTING_DATA_SOURCE` now use the data the strategy
+  passes in `pandas_data` for those assets. Before, the map replaced `PandasDataBacktesting`
+  and every lookup for the strategy's own assets still went to the routed provider: a strategy
+  that loaded its own CSV minute bars got provider prices, or no price and a failed run for a
+  symbol the provider does not know. Assets the strategy did not supply keep their route, and
+  `data_provenance.json` lists the supplied assets with vendor `your_own_data`.
+  Backtests whose strategy does not pass `pandas_data`, and backtests without a routing map,
+  use exactly the same data as before: the new path only runs for assets the strategy supplied.
+  Test: `tests/test_routed_strategy_supplied_data.py`.
+- A Data Downloader request whose queue position never moves no longer waits forever. A pending
+  request that has not started and has not moved for `LUMIBOT_QUEUE_STALL_SECONDS` (default 480)
+  fails with `DownloaderQueueStalled` and a plain reason, and is not resubmitted into the same
+  stuck queue. Moving queues, started requests and provider rate-limit waits are unaffected.
+  The stall reason is also written into the backtest download status when the stall is seen on a
+  repeat request check (release captain fix: that path referenced undefined names and the
+  status update was silently skipped).
+  Test: `tests/test_downloader_queue_stall.py`.
+
+## 4.6.101 - 2026-11-27
+
+### Fixed
+
+- Alpaca live: a bot waiting for the market to close no longer crashes with
+  `'Alpaca' object has no attribute 'process_pending_orders'`. The live Alpaca broker
+  called a backtesting-only method in `_await_market_to_close`; on an early-close day this
+  path ran at the bell and raised. Live fills already arrive through the trade stream, so
+  the call is removed. Other live brokers use the base `Broker._await_market_to_close`,
+  which never made this call. Thanks to @Apsion (PR #1253). Test:
+  `tests/test_alpaca_live_await_market_close.py`.
+
+### Added
+
+- **MetaMask perpetual broker & data-source LumiBot parity + Agent Wallet approval status.** `MetaMask` (`MODE="perp"`) now supports native Hyperliquid trigger orders (`stop`, `stop_limit`), grouped TP/SL orders (`bracket`, `oto` via `normalTpsl`, and `oco` via `positionTpsl`) with durable per-leg recovery and cancellation, `ORDER_SUPPORT` / `supports_order()` declarations (9/13 native; trailing stops and spot mode refused before transport), `get_contract_spec()`, `get_order_size_rules()`, sequential parent-first `cancel_orders()`, standard `OrderSide` normalization with canonical `reduce_only` enforcement on closing sides, and `USDC` default `quote_asset` on `Strategy` in perp mode. Adds first-class `Order.OrderStatus.AWAITING_APPROVAL` (`"awaiting_approval"`, active) for MetaMask Agent Wallet MFA approvals (`AWAITING_MFA`), propagating to grouped children and surfacing `approval_id` on `order.submission_outcome`, while user denials (`DENIED`/`EXPIRED`/`FAILED`) transition cleanly to `Order.OrderStatus.ERROR` (`REJECTED`) with `confirmed_rejected` certainty and zero venue submission. `MetaMaskData` adds L2 top-of-book `get_quote()` (enabling LumiBot-simulated `SMART_LIMIT`), per-symbol-preserving batched `get_last_prices()`, `get_contract_spec()`, and native `supports_native_timestep()` dispatch across all 14 Hyperliquid candle intervals (`1m` through `1M`). Also fixes `Decimal * float` fractional `Broker.close_position()`. Docs: `docs/METAMASK.md`, `docsrc/brokers.metamask.rst`, `docsrc/brokers.order_support.rst`. Tests: `tests/test_metamask_lumibot_features.py`, `tests/test_metamask_broker.py`, `tests/test_order.py`, `tests/test_broker_order_support.py`, `tests/test_broker_order_type_contract.py`.
+
+
+## 4.6.100 - 2026-11-25
+
+### Fixed
+
+- Backtest tearsheets are complete again on short backtests. 4.6.99 started the background
+  import of the report libraries at the first simulation step; a short run could reach its
+  report while matplotlib was still half imported, and the tearsheet became a placeholder
+  ("module 'matplotlib' has no attribute 'get_data_path'") with no tearsheet CSV. The import
+  starts at backtest start again, as in 4.6.98. The 4.6.99 "first step about 3 seconds
+  sooner" change is withdrawn.
+
+### Added
+
+- Live always-on bots can now persist `self.vars` to the local state file when
+  `LUMIBOT_PERSISTENT_STATE_ENABLED=true` is set (without enabling scheduled run-once mode).
+- `Trader.run_all()` now traps `SIGTERM` alongside `SIGINT` on the main thread so container
+  shutdowns cleanly flush `self.vars` via `_on_abrupt_closing` before exit.
+
+## 4.6.99 - 2026-11-25
+
+### Fixed
+
+- Schwab: an order that is partly filled while Schwab still shows it WORKING is now
+  reported as partially filled. `filled_quantity` and the average fill price stay current,
+  `on_partially_filled_order` runs once per new fill with that fill's own price, and
+  `on_filled_order` still runs exactly once at the end. Re-attach of a lost submit also
+  matches a smart limit sent as a plain limit and a 201 reply with no order id, and a
+  positive `max_age` on `get_order`/`get_orders` now bounds the read age like `get_positions`.
+- Routed IBKR backtests of forex and spot metals on minute or hourly bars now load the
+  backtest window once, like crypto, instead of asking the data downloader for one more bar
+  on every iteration. An hourly gold backtest sent one 3 to 35 second request per simulated
+  hour. Same bars, same results, far fewer requests. A window that starts or ends while
+  forex is closed (Friday 17:00 to Sunday 17:00 ET, or the daily 17:00 ET break) now counts
+  as loaded; before, a window ending on a Saturday was fetched again on every step.
+- Backtests reach their first simulation step about 3 seconds sooner on small machines:
+  the background import of the report libraries now starts at the first simulation step
+  instead of at backtest start, where it competed with startup. Same report, same numbers.
+  A request left by an earlier backtest in the same process that never took a step no
+  longer starts the import for a later backtest without a tearsheet.
+- A routed IBKR backtest whose window ends at the current minute no longer fails with
+  "asked for 1 bar, got 0": the run ends where the 20-minute delayed feed ends. Only
+  intraday stock, index and futures fetches move the end (daily bars, forex and crypto
+  have no delay), and the first full-window request already stops at the cutoff.
+- Idle live bots use far less CPU: the live loop no longer rebuilds the market calendar
+  every second (an idle NYSE bot went from about 0.26 vCPU to about 0.005 on ARM). Same
+  open and close times.
+
+## 4.6.98 - 2026-11-24
+
+### Changed
+
+- IBKR backtests of forex and spot metals (for example gold as `XAU/USD`) now read
+  IBKR Midpoint bars instead of Trades bars. IBKR has no reliable trade bars for these
+  pairs: an hourly gold request returned 28 to 31 of 50 bars and the backtest stopped with
+  "Required historical data unavailable"; with Midpoint it returns all 50. A source set by
+  the caller or by `IBKR_HISTORY_SOURCE` is still respected.
+
+- Backtest reports finish faster with identical numbers: the report libraries
+  (QuantStats, scipy, matplotlib) now load in the background while the backtest runs,
+  and each QuantStats drawdown table and monthly/quarterly/yearly aggregation is
+  computed once per report instead of repeatedly (13 and 30 times before). A 10-year
+  daily backtest's report step went from about 3.6 s to about 1.9 s on a laptop.
+  Switches: `LUMIBOT_PREWARM_REPORT_IMPORTS`, `LUMIBOT_REPORT_DRAWDOWN_CACHE`.
+- A backtest without an explicit risk-free rate now downloads the Treasury rate it needs
+  while it runs, not after it ends (7-10 s on a fresh machine). Same value. Switch:
+  `LUMIBOT_PREFETCH_RISK_FREE_RATE`.
+- Daily backtests spend less time valuing held positions between iterations, with
+  identical results: Alpaca daily bar lookups compute each index's dates once,
+  pre-open marks read the previous close in place, routed daily price snapshots apply
+  split checks once per snapshot, and the required-history check reads float columns
+  directly. Laptop runs of daily strategies took 1.2x to 3x less time.
+- Backtest `telemetry.json` adds `phases.simulation_cpu_seconds` and `machine`
+  (architecture, CPU count, CPU model) so wall-time differences between machines
+  can be told apart from code changes.
+- Schwab live: no order-list or account read before an iteration or on broad
+  `get_orders()` while nothing can change at the broker. A
+  read always happens while any order is UNKNOWN or still working, after any
+  submit, modify, cancel, fill or account-stream event, for 120 s after an order
+  is canceled, rejected or expired (late fills), for 300 s after a submit that
+  ended without a Schwab order id (timeout, 5xx, missing id), before any order
+  action that follows a skipped read, and at least every
+  `LUMIBOT_IDLE_SYNC_MAX_AGE` seconds (default 30; `0` turns the skip off).
+- Live reads asked for by the strategy stay fresh: `get_position`, `get_positions`
+  and `get_cash` always read the broker (only the per-iteration sync may be
+  skipped), and before a submit or modify that follows a skipped account read,
+  positions and cash are read again. `get_position`/`get_positions` take
+  `max_age` (`0` always reads, even inside a ttl).
+- Schwab: a submit that got no order id but reached Schwab (timeout, 5xx,
+  missing id) is re-attached when exactly one working or filled Schwab order has
+  the same asset, side, quantity, order type, limit and stop price and time in
+  force and was entered between 5 s before the submit started and 5 s after it
+  ended (orders with no entry time never match), so fills, cancels and
+  callbacks work. Two matching Schwab orders are
+  never guessed: an error names both, reads continue, nothing is resent. Only
+  brokers that stamp their reads watch unresolved submits.
+- Backtests no longer call the wall clock for order status times.
+- Schwab: an account-stream event drops the 1 s account-read reuse;
+  `max_age=0` position reads never use it.
+- Schwab live quotes: assets asked for in the last two iterations are fetched
+  together in one request (up to 250 symbols) at the start of each iteration, and
+  a quote younger than `LUMIBOT_QUOTE_MAX_AGE` (default 1 s; `0` off) is served
+  from memory with `quote.cache_age_seconds`. Absent quotes are never kept;
+  crypto never enters the list. Other brokers are unchanged.
+- Schwab live option chains are fetched once per underlying per
+  `LUMIBOT_CHAINS_CACHE_SECONDS` (default 900; `0` off). Each call gets its own
+  copy; after 4:00 PM New York time today's expiration is dropped from a kept
+  chain. Other brokers fetch every call.
+- `get_order` / `get_orders` take `max_age`: `0` always reads the broker. A
+  completely filled order is returned without another broker read; canceled and
+  rejected orders are still refreshed.
+- Live, opt-in: `wake_iteration_on_fill = True` on a strategy runs the next
+  iteration right after a fill (`wake_iteration_on_partial_fill` for partial
+  fills). Off by default: a strategy that orders in every iteration would order again.
+- Orders carry `status_updated_at` (moves only on a real status change),
+  `status_checked_at` and `status_source` (`"rest"` on Schwab; `None` elsewhere).
+- Live speed summary: one `[SpeedSummary]` JSON log line per minute
+  (`LUMIBOT_SPEED_SUMMARY_SECONDS`, `0` off), plus a `[QuoteCache]` line with
+  quotes served from memory and the oldest age served.
+
+### Fixed
+
+- The Schwab request pacer now holds `SCHWAB_REQUESTS_PER_MINUTE` over any 60
+  seconds, start-up included (live: 132.7 per minute let through at a setting of
+  100). Bursts are `SCHWAB_REQUEST_BURST_SECONDS` (default 6) worth of requests.
+  A Schwab data source with its own client now shares the broker's budget.
+- Ticks that only count toward a multi-minute `sleeptime`, and market-closed
+  ticks, no longer leave the executor's "iteration running" flag set.
+- The broker sync before each live iteration no longer spins without sleeping while
+  submitted orders drain, which slowed the order and fill threads.
+
+## 4.6.97 - 2026-11-24
+
+Ships everything in 4.6.96 (tagged, never published to PyPI: its release run stopped
+because the single-option author review still named the 4.6.95 candidate) plus:
+
+### Kalshi
+
+- Backtests find a series' markets through `data_source.search_markets(...)`, the
+  same public call live `KalshiData` answers. Rows hide prices and results not yet
+  settled at the simulated time. Strategies no longer need the internal
+  `kalshi_data` attribute.
+- New example `lumibot.example_strategies.kalshi_favorite_backtest`: buys the side
+  priced 0.80 to 0.95 on each settled market of a series and holds to settlement,
+  on public history with no account.
+
+## 4.6.96 - 2026-11-23
+
+### Webull OpenAPI
+
+- Webull OpenAPI candidate for individual accounts, with optional SDK installation,
+  an independently selectable data source, daily historical replay, and PaperTrade
+  qualification tests. The broker guide lists observed order lifecycles and remaining
+  qualification by product. Option replacements use Webull-assigned leg IDs
+  and preserve the original spread ratios. Live trade bars use the dated UTC
+  timestamp supplied by the Webull SDK. The adapter tracks native bracket children,
+  reconciles repeated option-package observations, reads signed vertical, butterfly,
+  straddle, strangle, calendar, diagonal, condor, iron condor and iron butterfly
+  holdings for the verified package shapes. Standalone DAY fractional-stock
+  buys can submit a cash amount and reconcile broker-assigned shares. The
+  adapter submits leg-out closes using the Webull position ID.
+  Covered stock and collars recover their equity shares and signed option legs.
+  Dated futures positions retain the contract month across process restarts.
+  Individual equity orders can carry native algorithm parameters, and event
+  orders preserve their execution mode and duration. Regression tests cover
+  duplicate partial executions in each instrument family. Rate-limited reads use
+  bounded retries, client order IDs survive worker restarts, and explicit
+  market-scoped history includes completed orders and mixed option/equity legs.
+  An unavailable exchange trade feed reports its entitlement error while other
+  subscriptions continue. The connection closes on the last unsubscribe.
+  PaperTrade checks cover incorrect account selection, invalid application keys,
+  overnight-only equity limit acceptance and cancellations, an SPY overnight
+  round trip, and the venue's rejection of overnight limits outside the session.
+  Minute OHLCV windows can be loaded once for ordinary pandas-backed replay. See `docsrc/brokers.webull.rst`.
+
+### Added
+- **New listings (IPOs) from SEC filings, including companies later delisted.** `self.fundamentals.get_listings(start, end)` returns every company whose first final prospectus (form 424B4 or 424B1) is dated in the window, with the ticker printed on the prospectus, its SIC code, its kind (operating company by default; blank-check companies and funds with `kinds=`) and the first public delisting notice (excluding confirmed exchange transfers of the same class); `self.fundamentals.get_listing(symbol)` returns one row. Point in time in backtests: SEC acceptance timestamps govern visibility when available. Today's ticker list holds only survivors (42% of the 3,705 companies with a final prospectus from 2019 to 2026 are no longer in it), so an IPO study built on it drops the losers. The table is built from public SEC files by `build_listings_table(years)` and shared through the backtest cache. Docs: `docsrc/fundamentals.rst` (New listings), `docs/SEC_FUNDAMENTALS.md`. Tests: `tests/test_sec_listings.py` (new module; red before: import error).
+
+### Fixed
+- **A bar number passed as a drawing time is an error, and epoch seconds draw at the right date.** `self.draw` read every plain number as epoch milliseconds, so a bar number (for example 677, a Pine `bar_index` copied as written) drew the object at 1970-01-01, off the chart, with no error, and epoch seconds landed in January 1970 too. A number below 1e8 now raises a `ValueError` that names the argument and says to pass `bar.time`, another datetime, or epoch seconds or milliseconds; numbers from 1e8 up to 1e11 are epoch seconds; larger numbers are epoch milliseconds as before. Datetimes and ISO strings are unchanged. Docs: `docsrc/indicators_drawings.rst`. Tests: `tests/test_indicator_drawing_times.py` (red before).
+- **Waiting for a fill inside a backtest iteration no longer hangs the run.** In a backtest an order fills when pending orders are processed after the iteration, so `wait_for_order_execution` / `wait_for_orders_execution` called in the same iteration waited forever (a hosted run sat 39 minutes). In backtests they now return the order as it is and log one warning; the order fills on the usual next step, so results are unchanged. Live brokers still wait. Tests: `tests/backtest/test_wait_for_fill_in_backtest.py` (red before: the run never finished).
+
+### Changed
+- **Schwab reads the account once per iteration instead of two or three times.** Cash/portfolio value and positions came from separate `get_account(POSITIONS)` calls with the same answer, and the held-trades loop could ask again; a one-pass-a-second scanner spent about 3 account reads a pass of a per-minute budget. One successful answer is now reused for `SCHWAB_ACCOUNT_SNAPSHOT_SECONDS` (default 1.0, `0` off) and dropped on every order or fill reconciliation, submit and cancel, so fills are never read from an old answer. Docs: `docsrc/environment_variables.rst`. Tests: `tests/test_schwab_account_snapshot_reuse.py` (red before).
+- **N-minute bars read kept bins without a per-call clean-up, with identical frames.** After 4.6.94's one resample per series, every 5-minute read still dropped empty bins from its window on each call (about half of 75 profiled seconds on a three-month BTC 5-minute run). The bins with every price are kept once; a window that starts on a bin boundary is a copied slice of them, so a caller changing its frame cannot change a later answer. Tests: `tests/test_data_window_resample_identical.py` (new count test red on 4.6.95; identity tests unchanged and green).
+- **Perpetual backtests look up funding and mark prices by bisection, with identical answers.** The perpetual account asks for funding events and the hourly mark on every simulated bar; each funding call normalized every funding row of the window and each mark call masked every hourly mark (about 80 of 454 profiled seconds on a three-month BTC 5-minute run). Funding rows are normalized once per loaded list and sliced by bisection (callers still get fresh dicts in the same order); the mark row is found with a sorted-index search. Tests: `tests/test_perpetual_funding_mark_lookup.py` (red on 4.6.95).
+- **Recording the history a decision consumed is cheaper when nothing can be missing.** Every indicator call records the history it read; when its series has no known hole and the frame holds every requested priced row, the record is now made without copying the frame (local: about 2.0 ms to 0.3 ms per call; about 36 of 373 profiled seconds on a three-month MNQ 1-minute run). Every other case keeps the full path, and the recorded evidence is the same. Tests: `tests/test_required_history_fast_path.py` (red on 4.6.95).
+
+## 4.6.95 - 2026-11-22
+
+### Added
+- **Indicator text options and arrows match Pine.** Boxes take `text_valign` (`top`, `center`, `bottom`), `text_wrap` (`none`, `auto`) and `text_formatting` (`none`, `bold`, `italic`, `bold_italic`); labels take `text_formatting`; table cells take `text_valign`, `tooltip`, `text_formatting`, `width` and `height` (percent of the chart, 0 fits the text); `self.draw.merge_cells(table, start_column, start_row, end_column, end_row)` joins cells like Pine's `table.merge_cells`. A new `arrow` output kind works like Pine's `plotarrow` (up arrow below the bar for a positive value, down arrow above for a negative one, length scaled between `min_height` and `max_height` pixels, defaults 5 and 100; up and down colors are a two-color `palette`). Every `describe()` output now lists `min_height` and `max_height`, and tables list their `merges`. Existing indicators draw the same. Docs: `docsrc/indicators_drawings.rst`, `docsrc/indicators_styles.rst`. Tests: `tests/test_indicator_drawings.py`, `tests/test_indicator_styles.py::TestArrowOutput`.
+
+### Fixed
+- **Live CCXT charts and bots share one series of an exchange's public candles with backtests.** Live (non-sandbox) CCXT reads stored the same candles under a second cache series and downloaded them twice; real Phemex and Coinbase candles matched row for row (720 of 720). They now read the one public series per exchange, symbol and bar size; sandbox endpoints and custom scopes keep their own. A candle with no real price is dropped, as backtests already did. Tests: `tests/test_ccxt_shared_bar_cache.py`.
+- **A process that read from the shared bar cache exits promptly.** An idle upload worker held a finished process open for about 5 seconds (production chart reads had their answer at 2.1 s and exited at 7.7 s). Idle workers now check every 0.05 s whether the process is finishing. Tests: `tests/test_shared_bar_cache.py`.
+- **A CCXT fill with zero reported cost keeps its average price.** Some exchange replies, including the documented Phemex spot order shape, leave cost at zero while reporting the average price. The fill was recorded as an error; it now uses the average. A fill with neither still reports the error. Tests: `tests/test_ccxt_recent_closed_order_reads.py` (red before).
+- **Agent history tables work with DuckDB 2.0.** DuckDB 2.0 refuses new work on a connection whose last result was not read to the end. `market_load_history_table` read one row of a `COUNT(*)` and dropped earlier views without reading their results, so the next load raised `ResourceInUseException: connection has an unfinished result from execute()` (hosted backtests install DuckDB 2.0; an hourly run crashed on its second history load, 4.6.93 and 4.6.94 alike). Every internal statement's result is now read in full. Results are unchanged. Test: `tests/test_agent_duckdb_lifecycle.py::test_history_loads_from_the_data_store_across_iterations_leave_no_open_result` (red on DuckDB 2.0).
+- **`get_historical_prices_for_assets` accepts `quote`.** Its docstring showed `quote=asset_quote`, and `get_historical_prices` takes it, but the batch method rejected the keyword, so forex and crypto strategies crashed with an unexpected keyword argument error. The quote asset is now passed to the data source (default `None`, unchanged). Tests: `tests/test_historical_prices_for_assets_quote.py` (red before).
+- **ProjectX futures history loads when bar times mix fractional and whole seconds.** One ProjectX history response can return `2026-09-10T20:00:00.123+00:00` next to `2026-09-13T20:00:00-04:00`. pandas guessed one format from the first value and raised on the rest, so 1-hour and daily futures history (live charts, bots) failed to load. Each value is now parsed as ISO 8601. Tests: `tests/test_projectx_helpers.py::test_history_bars_accept_timestamps_with_and_without_fractional_seconds` (red before).
+- **CCXT order reads can include recent finished orders, and `closed` no longer passes as a raw status.** `Ccxt.set_closed_order_read_window(days)` adds finished orders for markets named with `set_order_read_markets`, so a chart can draw fills. CCXT `closed` becomes `fill` only when something executed; `closed` with nothing executed (Phemex `Deactivated`) becomes `canceled`; `closed` with no executed amount reported stays `closed` (neither a fill nor a cancel is claimed). Default reads stay open orders only, and a failed history read keeps the open orders. Docs: `docsrc/brokers.ccxt.rst`. Tests: `tests/test_ccxt_recent_closed_order_reads.py` (red before).
+- **Schwab quotes and order submits honor `Retry-After`.** After an HTTP 429, quote requests and order submits used to call Schwab again on every loop, so a strategy running every second kept hitting the limit. They now wait for the time Schwab asks (seconds or an HTTP date, bounded to 0.25 to 60 seconds). Inside the wait, quotes fail visibly without a request (no invented quotes) and a submitted order errors with "nothing was sent. Retry after N seconds" instead of being sent or dropped. Docs: `docsrc/brokers.schwab.rst`. Tests: `tests/test_schwab_retry_after_and_reauth.py` (red before).
+- **Schwab option chains and price history honor `Retry-After` too.** Quotes, option chains and price history now share one market-data wait after an HTTP 429, so a 429 on any of them stops all of them from calling Schwab until the wait ends. Tests: `tests/test_schwab_request_pacing.py` (red before).
+- **Schwab `get_last_prices` is one request per 50 symbols.** It asked for one quote per asset (40 requests for a 20-stock and 20-option scan); it is now 1. A rate-limited batch is never split into per-symbol retries, here or in the options helper's strike-quote batch. Tests: `tests/test_schwab_request_pacing.py` (red before).
+- **Schwab retries once after a mid-run 401.** A rejected access token used to fail every request until restart unless the token file changed. With LumiBot-managed refresh, a 401 now triggers one token refresh and one repeat of the request; a failed refresh or second 401 is returned as before, with no loop. With external refresh mode, the saved token is re-applied once and the request repeated once. Tests: `tests/test_schwab_retry_after_and_reauth.py` (red before).
+
+### Changed
+- **Schwab paces its own requests.** Each Schwab client keeps a per-minute budget shared by the broker and its data source (`SCHWAB_REQUESTS_PER_MINUTE`, default 100, `0` turns it off). `SCHWAB_ORDER_RESERVED_REQUESTS_PER_MINUTE` (default 20) is kept for order sends, replaces, cancels and order reads, which are never refused by the budget, so quote polling cannot starve them. Market data waits up to `SCHWAB_MARKET_DATA_MAX_WAIT_SECONDS` (default 2) and then fails visibly with `RateLimitedError`. Docs: `docsrc/brokers.schwab.rst` (includes what public sources say about per-app versus per-account limits). Tests: `tests/test_schwab_request_pacing.py`.
+- **One-contract option pricing is about 10 times faster in backtests, with identical results.** Valuing a held option leg that has no real print on the current minute backs out an implied volatility (50 Black-Scholes evaluations) and prices the leg; each evaluation ran the vectorized formula on a one-element array (about 80 microseconds of numpy broadcasting overhead). `black_scholes_forward_price` and `implied_volatility_forward` now take a scalar path for plain positive finite numbers, with the same ufuncs and operation order, so every answer is bit-for-bit the same. Synthetic minute option backtest (profiled): implied volatility 7.7 s to 0.7 s; trade log and every per-iteration value identical to 4.6.94. Tests: `tests/test_option_price_estimate_scalar_path.py` (red on 4.6.94).
+
+## 4.6.94 - 2026-11-20
+
+### Fixed
+- **Live CCXT reads ask for the exchange's own bar size.** An hourly read of 1,220 bars through a CCXT connection fetched 73,200 one-minute candles instead (about 244 requests, 164 seconds on a Phemex perpetual chart), because `CcxtData` did not say it serves hourly candles. `CcxtData.supports_native_timestep` now reports every interval the exchange lists in `api.timeframes` (1h, 4h, 15m and so on), and those reads page the exchange's own candles (6 requests, about 6 seconds for the same read). Intervals the exchange lacks still read minutes and aggregate. Bars are the same exchange candles. Tests: `tests/test_ccxt_native_timeframes.py` (2 red before).
+- Schwab: when Schwab rejects an order submission, the error message now includes the reasons from the response's `errors` list (for example a short sale with no shares to borrow), not only its generic `message` field.
+- **Crypto backtests that start before a coin was listed no longer ask the exchange again every day.** A daily strategy whose window starts before its coin existed on the exchange re-requested the empty pre-listing minutes on every iteration, because an empty CCXT answer was never remembered (a daily SOL strategy on a 10-year window spent about 835 s per iteration). A zero-candle answer for a market the exchange lists is now stored in the shared bar cache as a confirmed-empty range; an answer that starts late has its skipped head asked once on its own, so real candles are never hidden. No candles are invented. Local measurement, daily SOL on public Coinbase from 2021-05-20 to 2021-07-10 (listed 2021-06-17), cold cache: 641.6 s and 4,114 exchange requests before, 61.9 s and 388 after. Docs: `docsrc/backtesting.rst`. Tests: `tests/test_ccxt_prelisting_history.py` (red on 4.6.93).
+- **Alpaca backtests no longer crash over a benchmark Alpaca cannot serve.** Alpaca has no index bars, so a finished backtest with an index benchmark (an SPX option strategy on the customer's Alpaca data) raised `RuntimeError: No data fetched for SPX-INDEX...` while writing its comparison line and was reported as failed. The benchmark is now read from the public daily series, or left empty with a warning; the strategy's own results are unchanged. Tests: `tests/test_alpaca_benchmark_window_returns.py::test_index_benchmark_alpaca_cannot_serve_never_crashes_the_finished_backtest` (red on 4.6.93), `::test_index_benchmark_with_no_public_series_is_left_empty`.
+- **Long AI-agent backtests no longer run out of memory from history tables.** Every `market_load_history_table` call whose bars were not already in the data store registered a new auto-named table (`spy_stock_hour_1`, `_2`, ...) and kept every one, with a cache entry per simulated time, for the whole run; two hourly AI-agent backtests were killed (exit code -9) after 3.4 and 4 hours. Auto-named tables from earlier iterations are now released at the next iteration's first load; tables the agent names itself are kept. Results are unchanged. Docs: `docsrc/agents_builtin_tools.rst`. Test: `tests/test_agent_duckdb_lifecycle.py::test_auto_named_history_slices_from_earlier_iterations_are_released` (400 frames after 200 iterations before, 2 after).
+
+### Added
+- **Coin-margined (inverse) perpetual backtests.** `crypto_future` assets such as `BTCUSD`, `BTCUSD_PERP` or `BTC/USD:BTC` routed to `binance` or `public` now read Binance COIN-M public bulk files (candles, hourly mark prices, funding where published) with inverse contract terms (100 USD per BTC contract, 10 USD for other coins, settled in the coin). They used to stop with `coin_margined_unsupported`. Fund the coin wallet (`quote_asset=Asset("BTC", "crypto")`). Docs: `docsrc/backtesting.perpetuals.rst`. Tests: `tests/test_routed_binance_bulk.py`.
+
+- **Smallest order size for an instrument (`Broker.get_order_size_rules`).** Ccxt brokers return the exchange's minimum order, quantity step, contract size and unit (Phemex BTC/USDT:USDT: 0.001 contracts of 1 BTC). Readers such as a chart ticket start from the smallest valid order instead of 1 whole coin. Other brokers return `None`. Docs: `docsrc/brokers.ccxt.rst`. Tests: `tests/test_ccxt_order_size_rules.py`.
+- **Open-order reads for named markets (`Ccxt.set_order_read_markets`).** Phemex answers open orders one market at a time, so a broker built without a stream (account and chart readers) asked all 322 active Phemex markets on every read, about 39 seconds of rate limiting alone. A reader that shows one market names it and the read asks about that market only; `None` restores the whole-account read; an unknown market raises `ValueError`. Docs: `docsrc/brokers.ccxt.rst`. Tests: `tests/test_ccxt_scoped_order_reads.py`.
+
+### Changed
+- **Faster N-minute bars from minute data.** A strategy that asks for 2-, 3-, 5-, 6-, 10-, 15- or 30-minute bars every few minutes moved its history window on every call, so the window was resampled from scratch each time (68 of 193 profiled seconds in a 1-month BTC perpetual 5-minute backtest). Bins wholly inside the window are now read from one resample of the whole series; only a first bin that starts before the window is rebuilt. Exactly the same frames (values, dtypes, index), checked on gaps, NaN prices and a DST change. Other bar sizes and integer-valued columns keep the per-window path. Test: `tests/test_data_window_resample_identical.py`.
+- ⚠️ **Schwab: stock short sales that did not choose a time in force now go out as DAY.** `create_order()` defaults to GTC, and Schwab refuses GTC short sales on hard-to-borrow stocks ("Good until canceled short sale orders are not accepted for hard to borrow securities"), so a strategy that simply shorted a stock (for example a hedge) had every hard-to-borrow short rejected while its other leg sat unhedged. Schwab's own screens default to DAY. Orders that pass `time_in_force="gtc"` still go out GTC; long buys and sells, options and other brokers are unchanged; `order.time_in_force` still reads `"gtc"` and the new `order.time_in_force_defaulted` says whether the caller chose. Tests: `tests/test_schwab_short_sale_default_day.py` (red on 4.6.92), `tests/test_schwab_positions_unit.py`. Docs: `docsrc/common_mistakes.rst`.
+
+## 4.6.93 - 2026-11-20
+
+### Added
+- **Indicators can draw every TradingView drawing tool.** `self.draw` adds `polyline` (Pine `polyline.new`: up to 500 points, curved, closed, filled) and `linefill` (Pine `linefill.new`, removed with its lines); labels take every Pine label style (`circle`, `flag`, `arrow_up`, `label_upper_left`, `text_outline` and the rest), `tooltip` hover text and `text_align`. Shortcuts for TradingView's toolbar build on lines and labels: `ray`, `extended_line`, `horizontal_line`, `horizontal_ray`, `vertical_line`, `crossline`, `trend_angle`, `info_line`, `text`, `callout`, `note`, `pin`, `flag_mark`, `price_label`, `price_note`, `signpost`. A `fill` output may shade against a price name (`between=("ohlc4", "trend")`). The built-in `supertrend` now shades green and red between price and its line like TradingView. Example: `lumibot/example_indicators/drawing_tour.py`. Docs: `docsrc/indicators_drawings.rst`. Tests: `tests/test_indicator_drawings.py`, `tests/test_indicator_styles.py`, `tests/test_example_indicators.py::test_drawing_tour_uses_every_drawing_kind`.
+- **Docs page for the built-in Supertrend indicator (`supertrend`, released in 4.6.92).** Settings, outputs, Buy and Sell markers and an example: `docsrc/indicators_supertrend.rst`.
+
+### Changed
+- **Perpetual liquidations close at the liquidation price.** A backtest checks liquidation on closed candles; it used to close the position at that candle's mark, which after a fast move could be far past the point where the collateral ran out, so a 10x cross-margined account could end below zero (a real backtest showed -165%). The position now closes at its liquidation price (collateral plus PnL meets maintenance margin, found from leverage, entry and the supplied maintenance rate; with no published rate that is the bankruptcy price), so the loss never exceeds the collateral at risk. Existing results change only for backtests that were liquidated: the account keeps the difference between the liquidation price and the later mark, and isolated gaps no longer need the modeled insurance credit. The fill row's `price_source` is `liquidation`; the liquidation event adds `trigger_mark`. Docs: `docsrc/backtesting.perpetuals.rst`. Tests: `tests/test_backtesting_perpetual_events.py`.
+- **Faster backtest reports.** At the end of every backtest the stats are deduplicated per timestamp, and same-instant returns are compounded. That used a Python call per timestamp (about 31 profiled seconds on a 3-month minute backtest); one grouped product now gives bit-identical numbers. The custom tearsheet metrics inputs (stats copy, return series, drawdown table) are built only when a strategy overrides `tearsheet_custom_metrics`; the base hook returns nothing. Tests: `tests/test_day_deduplicate_identical.py`, `tests/test_tearsheet_custom_metrics_hook.py`.
+- **Faster intraday futures backtests.** The fetch start for N futures bars (a walk back through the session calendar) was recomputed several times per simulated minute; a 3-month MNQ 1-minute backtest spent about a quarter of its profiled loop there (277,648 calls, 1.5 million session-bound calculations). The answer is now remembered per (end time, length, bar size), and each session's open and close is computed once per day. Same answers for naive and aware end times, across breaks, weekends, holidays and DST changes. Test: `tests/test_futures_history_start_memo.py`.
+- Option backtests: valuing a held leg checks whether its newest stored trade is in the current minute with integer minutes instead of building a pandas timestamp and converting time zones per leg per bar (about 77,000 calls in a 3-month minute iron condor). Same answers. Tests: `tests/backtest/test_option_valuation_array_marks_identical_results.py`.
+
+### Fixed
+- **Crypto account reads no longer fail on brokers built without a stream.** A broker created with `connect_stream=False` (scheduled jobs, account and chart reads) had no `stream` attribute, so every open-orders read on every CCXT exchange (Phemex, OKX, Kraken, Coinbase, Bybit and the rest) failed with `'Ccxt' object has no attribute 'stream'`. Disconnected brokers now start with `stream = None` and use REST; Tradovate cancel only dispatches through a real stream. Carries PR #1271. Tests: `tests/test_ccxt_stream_disabled_reads.py`, `tests/test_broker_initialization.py`.
+- **`localize_datetime` no longer crashes on daylight-saving clock changes.** A naive time in the repeated 1 AM hour each November raised `AmbiguousTimeError`, and one in the skipped 2 AM hour each March raised `NonExistentTimeError`, stopping the strategy. The repeated hour now maps to its earlier instant (a backtest never sees data from after that wall-clock time) and the skipped hour moves forward to the real time. Other times are unchanged. Tests: `tests/test_data_source_localize_clock_change.py`.
+- **Limit orders on bars with bid/ask now fill when the bar trades through them.** In a backtest whose data carries a bid and ask on each bar (common for futures, crypto and options), a limit order the quote did not reach was never compared with the bar's traded high and low, so it waited forever while the quote stayed above it. A strategy that cancels and re-places its limit every bar (a scalper refreshing its entry) never filled, although live the order rests the whole minute and fills on the dip. The run-time check now uses the same rule as the between-run checker: fill at the quote when it is marketable, otherwise check the bar's traded range. `IOC`/`FOK` orders are still canceled when the quote does not fill them. ⚠️ Backtests that use limit orders on quoted data may now show fills they did not show before (more accurate). Tests: `tests/test_backtesting_cancel_replace_limit.py`. Docs: `docsrc/backtesting.how_orders_fill.rst`.
+- Options: `find_strike_for_delta` only looked at strikes from $20 below to $30 above the underlying price, so a low delta on a volatile or high-priced underlying (a 16 delta put on a $500 ETF at 45% volatility sits about $55 below) came back as the edge of that band, far from the delta asked for. Every listed strike can now win; the search still starts near a Black-Scholes estimate and walks outward, so only a few strikes are priced. Data sources with no chain keep the old whole-dollar band. Test: `tests/test_options_helper_closest_delta.py::test_a_far_out_of_the_money_delta_is_found_beyond_the_old_dollar_window`.
+- SEC fundamentals: `get_metrics_table` with a metric name that does not exist (for example `"profit_margin"` instead of `"net_margin"`) used to turn every value of every row into `None`, with the reason only inside the `reasons` column, so a screen silently bought nothing. It now raises a `ValueError` that lists the metrics that exist. Test: `tests/test_sec_fundamental_metrics.py::test_an_unknown_metric_name_raises_in_the_table_instead_of_blanking_every_value`.
+- SEC fundamentals: `get_metrics_table` and `preload` given a universe as a string (for example an index name such as `"S&P 500"`) used to walk the string letter by letter and return a table of empty rows with no error, so a screen silently bought nothing. A bare ticker string (`"AAPL"`, `"BRK.B"`) is still one symbol; any other string now raises a `ValueError` that says to pass a list of tickers (LumiBot has no index membership lists). Test: `tests/test_sec_fundamental_metrics.py::test_a_universe_given_as_a_name_string_raises_instead_of_reading_letters`.
+
+## 4.6.92 - 2026-11-20
+
+### Added
+- **Tradier daily account balance history.** `get_historical_account_value()` returns the daily equity dates and values supplied by Tradier. History depth depends on the broker account. Docs: `docsrc/brokers.tradier.rst`. Tests: `tests/test_tradier_account_value_history.py`.
+- **Built-in Supertrend indicator (`supertrend`).** Pine `ta.supertrend` semantics with a green up line, a red down line, and Buy and Sell labels where the trend flips, like TradingView. `signals=False` hides the labels. Docs: `docsrc/building_indicators.rst`. Tests: `tests/test_indicators_v2.py`.
+
+### Changed
+- **Faster daily stock backtests: split checks no longer rescan the whole price frame on every read.** Each daily price read checked the frame's split-adjusted marker and scanned every row for a split on the current date. On long daily backtests that was O(rows) per read (about 35,000 reads on a 10-year run; 43% of the profiled loop on a 16-year top-N market-cap screen). LumiBot now keeps a small per-frame index of split rows and the marker, refreshed when the frame changes shape. The OHLC presence check on price reads looks at the newest row first and only scans when that row is empty. Results are identical (same trade log and per-iteration price, value and quantity with and without the index). Tests: `tests/backtest/test_split_facts_index_identical_results.py`, `tests/test_frame_has_ohlc_fast_path.py`.
+- **One market calendar object per calendar name.** `pandas_market_calendars` builds its holiday rules once per calendar object; LumiBot created a new NYSE or futures calendar before many schedule lookups (21 times in a 10-year daily run). Session bounds, trading-day lists and market-hours checks now share one object per name (`lumibot.tools.shared_market_calendars.get_market_calendar`). Same schedules. Test: `tests/test_shared_market_calendars.py`.
+- **More accurate estimated option fills in Alpaca backtests.** When an option has no trade on the fill bar, its fill is a marked estimate (`price_source=estimated`). With five or more other contracts of the same expiration in memory, the estimate uses a volatility smile fitted across them instead of only the contract's own last trade. Alpaca keeps its option bars in its own store, which the broker never read, so Alpaca backtests always used the weaker own-trade model even after a delta search had loaded the whole expiration. A data source can now list the option contracts it holds (`loaded_option_minute_frames(asset)`; never fetches), and the Alpaca source does. In an internal check on fully loaded ETF expirations the smile roughly halved the median error, and contracts with no trade of their own can now be priced from the smile. Option fill prices in Alpaca backtests that load several strikes change toward the real market. Backtests that load only their own legs are unchanged. Tests: `tests/backtest/test_option_estimate_reads_loaded_chain_from_any_source.py`.
+
+### Fixed
+- **Crypto-only backtests no longer stall on a stock benchmark.** The default benchmark is the stock ticker SPY. In a routed backtest that trades only crypto or perpetuals, its daily bars went through the stock data route (a broker history line that is cold for a crypto strategy), and a run could sit near the end waiting on that one comparison series. Such a backtest now reads a stock benchmark from the public daily series, or leaves the benchmark empty if that is unavailable. A bare benchmark name that matches one of the strategy's own coins (for example `benchmark_asset="BTC"`) now means that coin instead of a stock with the same ticker. Strategies that trade stocks or anything else keep the routed stock benchmark unchanged. Strategy results are not affected; only the comparison line is. Tests: `tests/test_routed_crypto_benchmark.py`.
+- IBKR futures: when the exchange lookup for a futures root fails and LumiBot falls back to `IBKR_FUTURES_EXCHANGE` (default CME), it keeps that fallback for the rest of the run instead of queueing the same lookup again. A stuck downloader queue made a 3-month MNQ backtest wait the full 30-minute lookup deadline twice. Test: `tests/test_ibkr_helper_futures_unit.py`.
+
+## 4.6.91 - 2026-11-18
+
+### Changed
+- **Faster option backtests: held legs are valued without rebuilding price frames.** On every bar the broker values each held option leg. It used to ask the data source for the leg's newest bars through `get_historical_prices`, which builds a pandas Bars object, then copied and filtered that frame just to read the newest trade's time and close. A data source that keeps the trades as arrays can now answer directly (`recent_bar_arrays`, implemented by Alpaca backtests); the broker uses it for minute-bar valuation and keeps the old path otherwise. Alpaca option quotes never carry a bid or ask, so valuation no longer runs a quote lookup per leg per bar that could only come back empty (`quotes_have_bid_ask`). In a profiled two-year weekly QQQ call spread, valuation was about half of the loop. Results are identical: trade log and every per-iteration account value, cash and option price match the old path on sparse (estimated marks) and liquid (real marks) contracts. Tests: `tests/backtest/test_option_valuation_array_marks_identical_results.py`.
+- Note on 4.6.90: its single-contract first-read change cut cached-file reads by 79% in that backtest, but the wall time of a warm 15-minute run did not change (the reads ran in parallel with the loop); a 1-minute run was 15% faster.
+
+## 4.6.90 - 2026-11-18
+
+### Changed
+- **Faster Alpaca option backtests, warm or cold.** The first read of a single option contract (a nearest-strike leg, an order, a fill) loads its trades from the month a week before the simulated date instead of from the backtest start. In a two-year backtest each contract used to read one cached file per elapsed month, nearly all from before it was listed (3,648 files for a weekly QQQ call spread). Earlier trades still load when a lookup needs them, so results are identical. The option fill estimate also looks for the contract's last real trade in its newest 60 minute bars (5 daily bars) before asking for its full week of history, which gives the same trade and no longer forces that older history to load. Tests: `tests/test_alpaca_option_first_load_month.py`, `tests/backtest/test_alpaca_option_first_load_month_identical_results.py`, `tests/test_option_last_real_trade_staged_lookback.py`.
+- Options: the log line for an option priced at its last trade (data sources with trade bars and no bid/ask, such as Alpaca option history) now says this is the normal backtest price. It used to say "last-price fallback ... missing bid/ask quotes", which AI agents reading the log reported to customers as a problem. Pricing is unchanged.
+- SEC fundamentals: when stored daily fundamentals rows cover a backtest date, `get_metrics_table` uses only them. A company the table leaves out (no filing data or no reliable close) has no value instead of being priced live, so an S&P 500 market-cap screen no longer downloads price history for hundreds of companies. Dates no table covers are computed as before; `LUMIBOT_SEC_METRICS_HISTORY=0` turns stored tables off.
+
+## 4.6.89 - 2026-11-18
+
+### Fixed
+- SEC fundamentals: a company that had filed nothing yet on the backtest date no longer loads price history for its price metrics (market cap, P/E, P/S, P/B are None either way). A market-cap screen over the S&P 500 starting in 2010 used to download prices for every company not yet filing in XBRL.
+
+## 4.6.88 - 2026-11-18
+
+Deploy marker: 0cb6049770ad30c03da8eb31c13772c95e855be7
+
+### Added
+- Stored daily fundamentals for fast screens: `lumibot.fundamentals.metrics_history.build_metrics_history` and `save_metrics_history` store every ready-made metric (market cap, P/E, revenue growth and the rest) per symbol per trading session, each row being `get_metrics` at that session's 16:00 New York close with that day's traded close. In a backtest, `get_metrics_table` reads a usable stored row instead of loading SEC files and price history for every candidate, so a "biggest companies" or P/E screen over many symbols needs prices only for the stocks it buys. A row is seen only after its session closed and is never used more than 7 days later; symbols, dates and metrics with no stored row are computed as before, and `prices=` still wins. Off switch for emergencies: `LUMIBOT_SEC_METRICS_HISTORY=0`. Tests: `tests/test_sec_metrics_history.py`.
+
+### Fixed
+- **Daily backtests no longer ask the data provider for future dates.** A daily window that ended tomorrow (a backtest ending today, or the padded window of a daily gap repair) sent a page dated in the future, which can only come back empty and first waited in the shared download queue (observed 18 to 98 seconds per request). Daily requests now end at the current time, and a window with no finished session is not requested. Bars returned are unchanged. Tests: `tests/test_ibkr_daily_edge_requests.py`.
+- **An empty pre-listing window is asked once, not on every run.** A wholly past daily window before the first cached bar that comes back empty (or with no usable bars, not a temporary failure) is remembered in the shared cache for 7 days. Windows that ended less than 7 days ago are never remembered, so a later bar is never hidden. Markers are never returned as bars. Tests: `tests/test_ibkr_daily_edge_requests.py`.
+
+### Changed
+- **One asset without history no longer fails a multi-asset backtest (owner-approved).** When an asset has no bars on a date (not listed yet, delisted, unknown symbol, or the provider returned nothing) while other assets have data, the strategy gets no price for it there and cannot trade it, one WARNING names the asset, and `settings.json` `data_health.skipped_assets` lists it with its date range and reason. No price is invented. The run still fails when no asset had any data, and a temporary download failure still fails it. Previously a 60-symbol top-N backtest over 2020 to 2026 completed all 2,513 days and was then marked "Required historical data unavailable" because one symbol had not listed yet on the first day. Tests: `tests/test_backtest_skipped_assets.py`, `tests/test_backtest_unknown_symbol_health.py`.
+
+## 4.6.87 - Unreleased
+
+### Fixed
+- **ProjectX (Topstep) brackets: a filled entry no longer looks active forever.** `create_order(..., order_class=BRACKET)` builds two local exit placeholders. ProjectX never sends them; it places its own take-profit and stop after the entry fills. The placeholders stayed "unprocessed", so the filled entry still reported `is_active()`, a strategy that cancels its own unfilled entries kept trying to cancel it, and every order sync looked the placeholders up at the broker (each live iteration took about 225 seconds). The placeholders are now dropped at submission, and the real exits carry `parent_identifier` set to the entry, so a strategy can link its exits to its entries. Tests: `tests/test_projectx_bracket_native_children.py`.
+- **A repeated cancel event no longer tracks the same order twice.** Each extra cancel confirmation appended the order to the canceled list again, which logged "Multiple orders found in lumibot with the same identifier" every minute for a strategy that re-cancelled an order. Applies to every broker.
+- **Routed backtests: option chains and intraday snapshot quotes now follow the `"option"` route.** The mixed data source inherited the ThetaData source's `get_chains()` and snapshot-quote path, so a map like `{"default":"ibkr","option":"alpaca"}` still asked ThetaData for chains and snapshot quotes, and option backtests failed at their first chain lookup when ThetaData was unavailable. Chains now come from the routed option provider (ThetaData, Alpaca or Polygon), and a provider without option chains raises an error naming it; there is no fallback to another provider. Maps that route options to ThetaData are unchanged.
+
+## 4.6.86 - 2026-11-17
+
+Deploy marker: 3e03a0560b5f958b99fef3913e7b619a66afbac0
+
+### Fixed
+- ⚠️ **Routed stock and index prices now move during the day in intraday backtests.** With a routing map that sends stocks or indexes to a non-Theta provider (for example `{"default":"alpaca","index":"ibkr"}`), `get_last_price()` and `get_quote()` were pinned to daily bars, so an intraday strategy read the previous session's close all day (an SPX 0DTE run read 7376.86, the prior close, at 10:00 and 15:45 on a day the index traded 7422 to 7577, and picked its strikes off that). Once a run steps intraday these lookups use intraday bars. Daily runs, and lookups before intraday cadence is seen, keep daily bars. If the provider returns no intraday bars, the daily close is used and a one-time `[ROUTED][INTRADAY_UNAVAILABLE]` warning says so. What changes in existing results: intraday option strategies with a routed stock or index underlying now see the real intraday underlying price, so strike selection, intraday rules and stock fills change toward the live result; the first such lookup per symbol loads that symbol's intraday history for the run window, which can add download time. Option expiry settlement already used the expiry day's closing index level and is unchanged.
+- **Weekly index options use their weekly root (SPX -> SPXW, NDX -> NDXP, RUT -> RUTW, VIX -> VIXW).** An SPX option expiring on a non-monthly date got no price and no trades in Alpaca backtests, because Alpaca lists those contracts under SPXW. One shared rule (`lumibot/tools/index_option_roots.py`) now picks the root from the index and expiration for Alpaca backtesting, the Alpaca live broker and data source, and the Tradier and Schwab brokers and data sources. Monthly AM-settled contracts keep the index root (including the Thursday monthly when the third Friday is a holiday); XSP and an explicit SPXW are unchanged. What changes live: Tradier and Schwab order symbols change for weekly SPX/NDX/RUT/VIX options only. The Tradier and Schwab change is unit-tested only and has not yet been proven with a real order at either broker.
+- **IBKR contract lookups: a stored "no such contract" answer no longer blocks a fixed lookup.** Misses carry a lookup version and expire; gateway or error answers are never stored as misses. A share class like BRK.B that failed before the 4.6.83 share-class fix now finds its contract.
+- **Yahoo corporate-action lookups ask share classes with a dash (BRK.B -> BRK-B).** The dot form failed and was retried every simulated day, which made multi-year stock backtests with a share-class symbol take hours.
+- **Working orders on expired option contracts are now canceled.** An option order that never filled (no prints for the contract, or a limit never reached) and had no position behind it stayed active forever with no fill, rejection or cancel. It is now canceled at expiry with the reason on the order (`[OPTION_EXPIRY][CANCEL]`); multi-leg packages are canceled whole.
+
+### Performance
+- **Alpaca option chains are cached per underlying and expiration month** (memory, disk and the shared cache) instead of per simulated day. Chains are unchanged; a 2-year synthetic run goes from 48 listing calls to under 30.
+- **Faster option fills in backtests, same results.** The fill path read the same contract and underlying bars many times per bar (every leg of every waiting package, every estimate step). Each (contract, length) is now read once per bar and reused, and the "did this bar trade now" check runs over the whole window at once instead of row by row. On a synthetic run with two waiting packages the order-fill path made 661 history reads instead of 2,241; the trade log and every per-minute account value are byte-identical (`tests/backtest/test_option_fill_path_memo_identical_results.py`). Account valuation reads are unchanged.
+
+## 4.6.85 - 2026-11-17
+
+Deploy marker: 950105a5859b0e60b7ba0217eb88853c569bf2ee
+
+### Fixed
+- IBKR daily history: the 5-day minimum age before a session can be remembered as confirmed missing is now measured on the exchange calendar (New York) instead of the UTC date. After 7 PM New York the UTC date is a day ahead, so a session 4 days old could be marked one day early.
+
+### Release note
+- 4.6.84 was tagged but not published: its release tests hit that date boundary. 4.6.85 carries everything in 4.6.84 (including the live futures session fix) plus this fix.
+
+## 4.6.84 - 2026-11-17
+
+Deploy marker: 24d02fd89098ecb0b17118158b0822e5d05d1b6f
+
+### Fixed
+- Live futures bots: a live bot on a calendar whose sessions open the evening before their date (`us_futures`, for example ProjectX/TopstepX) no longer crash-loops when started after the 6 PM ET reopen. `get_time_to_close()` measured to today's calendar row, which had already closed while the market was open, so it went negative, and the executor then tried to move the clock with `_update_datetime`, which only backtesting brokers have (`'ProjectX' object has no attribute '_update_datetime'`). The bot never ran an iteration. Time to close and `market_close_time()` now use the session that is open now, and the clock nudge runs only for backtesting brokers. Backtests are unchanged.
+- IBKR daily history: a session the provider answers around but has no bar for (it returns the days before and after) is now stored with the cached file as a confirmed-missing marker, never a price, and is not asked again for 30 days. Before, the answer was thrown away, so every backtest (and every parallel backtest) asked for the same old session again and waited for it. Sessions from the last 5 days are never marked, and a failed or empty request stores nothing.
+- IBKR daily history: bars joined into one daily series must be on one price scale. When a fetched page and the cached bars (or two pages of one fetch) differ by a whole split factor on the same sessions, or in the one session where they meet, the fetch now fails visibly and nothing is merged or stored. Before, such a page was stored, so one file could hold years of prices at ten times the scale of the rest (seen after a 10-for-1 split), which made market cap ten times too large and booked a fake loss at the join. No price is ever changed by this check, and moves inside one provider page are not judged.
+- IBKR history: while a backtest waits on a history request, its progress heartbeat now reports the download as active (symbol, bar size, queue position and estimated wait) instead of an empty `download_status`, so a run that waits on market data no longer looks frozen.
+- IBKR daily history: after one gap repair request misses its queue deadline, later repairs in the same run do not wait for 120 seconds, so a busy data line costs a run one repair wait instead of one per symbol. The run continues with the bars it has and the repair is tried again later.
+
+## 4.6.83 - 2026-11-17
+
+Deploy marker: cd39397acd7998874a8ddaebe4b086a9f1702eb2
+
+### Fixed
+- IBKR: a stock share class written with a dot or a dash (for example `ABC.B` or `ABC-B`) now finds its contract. IBKR lists share classes with a space, so the lookup found nothing and the symbol had no price history.
+- Backtests: a multi-leg `SMART_LIMIT` package on option data without bid and ask no longer waits until its timeout cancels it when one contract did not trade on the bar. The log already said the order was downgraded to market, but the market-style fallback needed a bar open for every leg, and it filled legs one after another, so an earlier leg could fill while a later one could not. The fallback now prices every leg first and fills the package whole or not at all. A leg with a bar still fills at that bar's open. An option leg without one is priced as a multi-leg market order prices it (a quote or trade on the current bar, else the model estimate) and is marked `estimated` in the trade log and price-source counts. Packages whose legs all had bars fill exactly as before. Documented in `docsrc/smart_limit.rst`.
+- Total Return in `*_tearsheet.csv` and `*_tearsheet_metrics.json` keeps two decimals like every other row. It was written as a whole percent, so an account that went from 100,000 to 101,673 read as `2%` next to `CAGR 6.81%`. The figure is refined only when the compounded return of the same series rounds to the whole percent already shown; otherwise it is left as written. The HTML page is unchanged. Documented in `docsrc/backtesting.tearsheet_html.rst`.
+
+### Added
+- Read-only fallback cache: `LUMIBOT_CACHE_FALLBACK_MODE=prefer_larger` reads the fallback copy of a cache file when it is larger than the primary copy of the same key, so a cache that holds a short copy of a series borrows the fuller one instead of downloading the difference. Default behaviour (`readonly`: fallback only on a miss) is unchanged; the fallback is never written.
+
+## 4.6.82 - 2026-11-17
+
+Deploy marker: 920fefbdcd993495ed96ccb8772e98a84922ece4
+
+### Changed
+- Backtests that rank a large stock universe by SEC fundamentals every month are faster, with the same results. Measured on a warm hosted run (top 5 of 503 stocks by market cap, 10 years, Alpaca daily bars): 767 seconds, of which 229 in the first rebalance and about 2.7 per later rebalance. Four causes are removed here. (1) Every daily price lookup on Alpaca data converted the whole trading calendar to dates to find one session (about 1 ms per price, 503 prices per rebalance, and every position on every simulated day); the calendar is now indexed by date once. (2) Exact filing times were read from each company's whole submissions file (hundreds of kilobytes) one company after another inside the loop; they now come from a small per-company file (`sec/submissions_acceptance/`, same freshness rules) and a table loads the ones it needs together. (3) Share counts filed per share class were read from each filing's XBRL data (megabytes) on every backtest; the counts read from a filing are now kept per company (`sec/cover_share_counts/`) in the local and shared cache. (4) Each stock symbol's daily frame logged several pandas `SettingWithCopyWarning` lines while it was built, and every cached bar partition built a new empty frame before decoding. On a warm local cache the monthly table for 503 companies went from 0.69 to 0.33 seconds; the 13 tables compared are identical value for value. Documented in `docsrc/fundamentals.rst`.
+
+### Fixed
+- A backtest without a benchmark now gets its own performance numbers. With `benchmark_asset=None` (common for futures runs), or with a benchmark that had no prices for the tested window, the tearsheet step wrote a placeholder page and a metrics file saying `unavailable` / `insufficient_data`, although the strategy's daily returns were all there, so nothing downstream could read its Sharpe ratio, Sortino ratio or drawdown. The strategy's numbers are now written whenever its return series exists. A missing, non-overlapping or flat benchmark only leaves out the comparison, and `*_tearsheet_metrics.json` says so in `metadata.benchmark` (`status: unavailable`, `reason: no_benchmark`, `benchmark_does_not_cover_window` or `benchmark_is_flat`); benchmark returns are never invented. Runs with a covering benchmark are unchanged. Documented in `docsrc/backtesting.tearsheet_html.rst`.
+
+## 4.6.81 - 2026-11-17
+
+Deploy marker: 14cac31043f0bac29bf27547235cc5cc0f2bbefd
+
+### Changed
+- Backtests that read a built-in indicator on every bar are much faster. `self.indicators.supertrend(...)` (and 25 other built-in indicators) used to be recalculated over the whole history seen so far on every call: a three month backtest on 5 minute bars spent 85% of its simulation there (about 18,900 calculations over up to 10,000 bars each). In a backtest these indicators are now calculated once over the stored bar series and the row of the current bar is read. The row of a bar depends only on that bar and earlier ones, so the value is the same number and no later bar can reach it; `tests/test_indicators_call_cost.py` compares both paths bar by bar for every listed indicator, on a series read from its first bar and on a moving 10,000 bar window. Indicators that are not prefix-stable (for example `stoch`, `t3`), running totals and rolling sums on a moving window, custom functions, the first 500 bars and live trading keep the bar-by-bar calculation. Results do not change. Documented in `docsrc/indicators_backtesting.rst`.
+
+## 4.6.80 - 2026-11-17
+
+Deploy marker: ca0d6f57514998779f437a84bf428deb65770ae1
+
+### Fixed
+- Futures backtests on 5, 15 or 30 minute bars no longer wait on provider requests for closed sessions. The futures cache hole check added in 4.6.76 measured gaps with a one minute step on every intraday series, so on multi-minute bars each weekend and holiday close looked like a hole (the last 5 minute bar before the 17:00 ET close starts at 16:55) and was requested again in every backtest: a three month MNQ run on 5 minute bars sent 23 requests that could only come back empty before its first simulated bar, about 10 minutes of waiting. Gaps are now measured in bars of the series and need two hours of open exchange time, so closures are never requested; one minute series behave as before. A real hole the provider answers with no bars gets a dated note in the cache (never a price) so later backtests do not ask again for 24 hours; a failed request writes nothing and is retried. Documented in `docsrc/backtesting.ibkr.rst`.
+
+## 4.6.79 - 2026-11-17
+
+Deploy marker: 231864e2cc8492fa3de72c2f21d664e18fc98f0a
+
+### Fixed
+- Option backtests: an order for a deep in-the-money contract with no quote and no trade on its bar now fills at a labeled estimate instead of never filling. When the contract's last real trade was at or below its value with no volatility (it printed while the underlying was somewhere else in that bar), no volatility explains it and the estimate used to be skipped; the order, and every multi-leg package containing that leg, then stayed open until expiry (in a one-year monthly call ratio spread 4 of 10 expiry-day closes never filled, and one sold call was assigned into 100 short shares). The trade carried no time value, so the estimate is the contract's in-the-money value at the current underlying price, marked `price_source="estimated"` and counted in `optionFillPrices`. All legs of a package still fill on the same bar or not at all; a real quote or trade on the bar still wins; a print above anything a volatility can reach still gets no estimate. Documented in `docsrc/backtesting.how_orders_fill.rst`.
+
+## 4.6.78 - 2026-11-17
+
+Deploy marker: 2998bad9c2da92dd74c9f2df3b33225a6b2656b2
+
+### Fixed
+- `fundamentals`: one filing at the wrong scale (EPS a thousand times too large with the share count a thousand times too small) is no longer read as a stock split followed by its exact reversal. Share counts, EPS-based ratios and market cap for that company were `None` (or on the wrong share basis) for the months around the bad filing.
+
+## 4.6.77 - 2026-11-17
+
+Deploy marker: 587dec8f7c7e370f78bfd2717f6ca92816a4cb38
+
+### Fixed
+- `fundamentals.get_metrics` / `get_metrics_table`: market cap as of a past date is right or it is `None` with a reason. Ranking a 500-company universe by market cap in a ten-year backtest on adjusted prices put two mid-size companies first and left out the largest ones. Four causes: (1) a cover-page share count filed a thousand or a million times too large was used as filed; a filed count more than 50 times away from the company's other filed share counts is now skipped and the latest count that agrees is used. (2) Backtest prices adjusted for later splits and dividends, from a data source with no split history, were refused for every company that split later and otherwise used as if they had traded (about a third too low for a high-dividend stock ten years back); the price is now turned back into the price traded that day from the data source's as-traded closes. (3) An EPS restatement with no share count to compare was read as a stock split, which removed the company until the next filings. (4) A share-class ticker written with a dot, slash or space (`BRK.B`) was not found. Existing results change only toward the real numbers: P/E, P/S, P/B and market cap on adjusted backtest data now use the traded price. Documented in `docsrc/fundamentals.rst` ("The market cap rule").
+
+### Added
+- Backtest data sources can implement `get_backtest_as_traded_daily_closes(asset)` (and optionally `prefetch_backtest_as_traded_daily_closes(assets)`) to give the unadjusted close next to the close their backtest prices use. Alpaca backtests implement both with grouped requests for unadjusted daily bars (about 100 symbols per request, stored in the shared bar cache like every other bar).
+
+## 4.6.76 - 2026-11-17
+
+### Fixed
+- Option backtests value every leg for the same moment. A held option contract was marked at its last trade, so one leg of a position could be valued at this bar's trade and another at a trade from hours or a day earlier while the underlying moved in between; the account value then swung for one row and came back (a call ratio spread read -56.6% and then +57.4% inside one day, with a 35-wide spread "worth" 62.71). Now a contract with a real quote or trade on the valuation bar keeps that real price, and any other contract is valued at a model estimate for that moment (the underlying's price now, volatility implied by the contract's own last real trade). On daily bars a day's first trade has no time of day, so the day's bar is used as a real mark only once the session has closed; before that the contract is estimated from earlier sessions, and today's bar is never read before the open. `data_provenance.json` counts the two kinds under `optionValuationMarks` (`real`, `estimated`). Valuation only: fills, trades and final cash are unchanged, so a closed position's profit is the same; account values between trades and the maximum drawdown can change. Documented in `docsrc/backtesting.how_orders_fill.rst`.
+- Backtests: a position that has just been opened and has no market price yet is valued at its own fill price instead of being left out of the account value. Before, a new multi-leg option position could be valued with only some of its legs for one row (for example a spread opened before the open, when only one leg had a price), which showed a false one-row jump in account value and a wrong maximum drawdown. The fill price is used for valuation only and is replaced by the first real price. Positions with no known price at all are still skipped with a warning.
+- Futures backtests value a position at the last real close during the quiet minutes after a market reopening instead of failing or using a stale mark, and multi-hour holes inside a cached dated-futures minute series are repaired through the normal history path (one refetch of the hole's own window).
+- A strategy lookback longer than a symbol's history (200 daily bars on a newly listed ETF) no longer marks the Interactive Brokers backtest failed when the provider holds nothing before the first bar and the returned bars have no holes. `data_health.history_starts` states "History for X starts on DATE". Failed requests and holes still fail the run.
+- Binance perpetual and spot backtests whose requested end is later than the last published bulk file (files arrive about a day late, so "backtest the last 3 months ending today" always reached past them) no longer fail with `PERPETUAL_DATA_UNAVAILABLE`. The run ends at the last published bar and the data provenance `notices` carry a `data_ends_before_requested_end` entry ("Data for SYMBOL ends on DATE ...") with the requested end. No bar after the last real one is filled or invented. A window that starts after the last published bar still stops with `no_data_for_window`. Documented in `docsrc/backtesting.perpetuals.rst`.
+
+### Added
+- Optional read-only fallback cache. Set `LUMIBOT_CACHE_FALLBACK_S3_BUCKET` (plus prefix and version if different) and a remote cache read that misses is retried in that second location; anything downloaded or computed is still written only to the primary cache, and the fallback is never written. `LUMIBOT_CACHE_FALLBACK_MODE=off` turns it off per run, and an unreadable fallback degrades to a normal cache miss. Cache telemetry and the run summary report fallback hits. Documented in `docs/REMOTE_CACHE.md` and `docs/ENV_VARS.md`.
+
+## 4.6.75 - 2026-11-16
+
+Version 4.6.74 was tagged but never published to PyPI (its release gate failed); everything below ships in 4.6.75.
+
+Deploy marker: 2397fcc2f2b7f32b75b28902ca740d02c87b8511
+
+### Fixed
+- Interactive Brokers stock and ETF daily history now reads and fills the shared cache on a trading day. The corporate-action table (splits and dividends) used to be required through today's session, which its source cannot supply until after the close, so every run on a trading day fell back to a private, never-shared cache and downloaded each symbol's whole history again (about 2.5 minutes per stock). One session of lag is now accepted; the split list is part of the cache key, so a split on the missing day changes the key and the data is refetched. After a weekend or holiday the last closed session is still required, and two or more sessions behind stays unverified.
+- An options backtest on Alpaca data that also reads an index (`BACKTESTING_DATA_SOURCE={"default":"alpaca","index":"ibkr"}`) gets its option chains, option prices and fills from Alpaca again. Such a map was handed to the routed source, which asked ThetaData for every chain and expiration. Alpaca now stays the engine and only the other listed asset types are read from their provider. Plain `alpaca` and every map with another default are unchanged.
+- Native backtest partial executions continue through the remaining quantity without duplicate fills or fees. Final chunks finish the order and preserve its weighted fill price; canceled remainders and OCO protection stay respected.
+- Perpetual data errors describe the selected provider's limits and explain existing native CCXT selection without suggesting a different contract or settlement currency. Routing, machine-readable reasons and successful data access are unchanged.
+
+## 4.6.73 - 2026-11-15
+
+Deploy marker: dadfd7128af4fd61a96de0d7869897c82160d560
+
+### Added
+- Backtest input observations retain literal last-price API results, their asset/quote identity, simulation time and unavailable reasons. History remains separate, repeated cached observations deduplicate, and scalar evidence has a 10 MiB payload budget with explicit incomplete-capture reporting. Checksums and cleanup apply without another data request or changes to trading behavior.
+
+### Fixed
+- Diagnostic capture counters now roll back with a failed batch commit, so a failed write does not consume the observation allowance or overstate exported row counts.
+- Diagnostic completeness preserves earlier recording failures after storage recovers, and already-recorded scalar duplicates do not falsely report an observation-limit omission.
+- Phemex funding coverage normalizes legacy hour counts and newer second counts, preventing false missing-funding warnings for an eight-hour interval. Funding payment timestamps, rates and cashflows are unchanged.
+
+## 4.6.72 - 2026-11-15
+
+### Added
+- New documentation page, Draw Boxes, Lines, Labels and Tables from an Indicator, for the existing `self.draw` indicator drawing objects (Pine's `box.new`, `line.new`, `label.new`, `table.new`), with a working example and the 500-per-kind limit. No behavior change.
+
+## 4.6.71 - 2026-11-15
+
+Deploy marker: 0cd1aaa7f
+
+### Fixed
+- Perpetual archive-tail errors expose exact requested boundaries, timezone and observed candle endpoints in machine-readable detail. Callers can distinguish a UTC archive tail from their local calendar window without guessing provider coverage. Dates, data sources, fills and existing trading behavior are unchanged.
+
+## 4.6.70 - 2026-11-15
+
+Deploy marker: 78d0e837ae42fb72eb3d2f0169f8840fe3636b54
+
+### Added
+- Backtests can declare starting cash in a different currency through optional `budget_conversion` or `BACKTESTING_BUDGET_CONVERSION` JSON. The caller supplies the input and wallet currencies and a finite positive conversion rate, so USD, stablecoin, crypto and FX budgets initialize in the intended quote-wallet units. Optional rate provenance is retained in settings; approximate or later observations are disclosed without automatic provider lookup. Existing numeric budgets, defaults and live balances remain unchanged. See the Backtesting Function documentation for units, examples and limits.
+
+## 4.6.69 - 2026-11-15
+
+Deploy marker: 302404459a544927b8aa81b8b8abed3a4463cf5a
+
+### Fixed
+- Backtests no longer fail when an aware clock target uses a different timezone implementation from the broker, including a UTC end bound reached after a resting order fills. Timezone conversion preserves the same instant, fill timing and configured end of the backtest.
+
+## 4.6.68 - 2026-11-15
+
+Deploy marker: 8b457fdaca155f6a7d43766e954eda6a94cafc08
+
+### Fixed
+- Preserve an explicitly selected public CCXT exchange in automatically routed backtests, including native inverse and linear perpetual contracts. Existing automatic defaults and explicit provider maps remain compatible.
+- Bound cached funding coverage by actual observed settlements; an empty minute no longer suppresses later funding events, and missing history remains disclosed.
+- Preserve all observed funding rows when shared-cache writers overlap or publish from stale snapshots.
+
+### Added
+- Share public CCXT market metadata, sparse funding history and separately keyed historical mark candles across backtests, with native contract and settlement units. See the perpetual backtesting documentation for exchange selection and data limits.
+
+## 4.6.67 - 2026-11-15
+
+Deploy marker: ce795f880
+
+### Fixed
+- Binance spot and USD-M perpetual backtests retry missing archive tails when daily files become available. Previously an incomplete response could mark a longer range as cached, so subsequent runs never fetched the newly published candles. Existing rows and the shared cache identity are preserved; missing prices are still reported rather than filled or substituted.
+
+### Added
+- Full trade-event CSV/Parquet exports include optional `asset.contract_spec` JSON with authoritative derivative base, quote, settlement, face size, inverse flag and native quantity units. This makes inverse and linear contract exposure interpretable without changing order quantities or execution. Logging performs no provider metadata requests. Unavailable terms remain empty; existing columns retain their order and meaning.
+
+## 4.6.66 - 2026-11-14
+
+Deploy marker: b63710ac7df5df3c03a5f3d72befc067f090ec0a
+
+### Fixed
+- Futures backtests (Interactive Brokers route): a run was marked failed ("valuation bars, asked for 1 and got 0") when a position was still open after an exchange holiday halt or early close, for example the 1:00 PM ET equity index halt on Jul 3 and Labor Day. The closure check knew only weekends and the daily 5 to 6 PM ET break. Equity index, metals and energy futures now also use the exchange calendar, so the open position is valued at its last real close until the market reopens (valuation only: no bar, trade or fill is made). A gap inside a normal session is still reported as missing. Other products keep the old rule.
+- Futures backtests: an order on a continuous equity index future (ES, MES, NQ, MNQ, RTY, M2K, YM, MYM) placed while the June 2026 contract was the front month never filled, so a strategy could silently skip about seven weeks. The order was bound to the third Friday (Jun 19 2026, an exchange holiday) while the listed contract stops trading on Jun 18. A contract's last trade day now moves to the prior exchange business day when the rule day is a holiday. Backtests that cover March to June 2026 change (trades that were missing now happen).
+- Futures: continuous silver (`SI`) used January as a front month and stayed in a contract until mid delivery month, after first notice. It now uses Mar, May, Jul, Sep, Dec and rolls 7 business days before first notice, like gold. Backtests of continuous `SI` change (more accurate contract).
+
+### Added
+- Futures: roll rules for every commonly traded product. New: RTY, M2K, SIL, HG, MHG, PL, MNG, RB, HO, ZT, ZF, ZN, TN, ZB, UB, 6E, 6J, 6B, 6A, 6C, 6S, 6N, M6E, M6A, M6B, ZC, ZW, ZS, ZL, ZM, LE, HE, BTC, ETH, VX (months and last trade days from the exchange contract specifications, cited in `lumibot/tools/futures_roll.py`). Before, these fell to the default rule (Mar/Jun/Sep/Dec, roll on the 15th), which picked a thin or wrong contract month for metals, energy, grains, livestock and VIX, and could hold an FX contract past its last trade day. `futures_roll.contract_last_trade_date()` is new. An unknown symbol still uses the default and now logs one warning. Docs: `docsrc/futures.rst` ("How Continuous Futures Roll").
+- Routed backtests (Interactive Brokers route): 5, 10, 15 and 30-minute stock and ETF bars are answered from the loaded 1-minute series when every requested bar, and the bar before the oldest one, is a finished bar of today's regular session and every minute in them traded. The answers are identical to the provider series (checked on made-up bars in tests and on local cache files: 12,112 returned bars, 0 different requests); any other request loads the provider series as before, because pre-market and after-hours bars are not equal to a rebuild. On by default; off with `BACKTESTING_INTRADAY_BARS_FROM_MINUTES=false`. Hourly bars and futures unchanged. Docs: `docsrc/backtesting.ibkr.rst`.
+- Alpaca backtests: 5, 10, 15 and 30-minute stock bars are built from the cached 1-minute series instead of downloaded, when every requested bar is inside today's regular session (the bars are identical to Alpaca's: 8,448 of 8,448 measured, including a half day and a stressed week). Any other request downloads Alpaca's series as before, so results do not change. On by default; off with `intraday_bars_from_minutes=False` or `BACKTESTING_INTRADAY_BARS_FROM_MINUTES=false`. Futures are unchanged (single contracts measured identical, continuous futures not yet). Docs: `docsrc/backtesting.alpaca.rst`, `docs/investigations/2026-11-14_INTRADAY_BARS_FROM_MINUTE_BARS.md`.
+
+## 4.6.65 - 2026-11-14
+
+Deploy marker: 0ccb9dfbe80568fec6a2e7b8953de406c8ca0fe0
+
+### Fixed
+- Alpaca backtests: `get_historical_prices_for_assets` downloaded stock history one symbol per request. Stock bars not cached yet are now requested up to 100 symbols per request (the backtest window and history before the window), written to the same per-symbol cache files. 250 symbols: 250 requests down to 3. Bars, cache keys and errors are unchanged; a refused grouped request falls back to one request per symbol. Docs: `docsrc/backtesting.performance.rst` ("Faster scanners").
+- Backtests: a grouped history call over hundreds of symbols re-serialized every history row for the market input evidence on every scan, because only 32 symbol streams were remembered (500 stocks x 200 daily bars: about 2.5 s per scan, down to about 0.24 s). Up to 4096 streams are remembered now (total remembered rows still capped) and a grouped call commits its records once. The recorded evidence is unchanged.
+- Fundamentals: `shares_outstanding` and `market_cap` were `None` for companies with several share classes (for example Meta, Mastercard, Comcast, Nike), which file no single cover-page share count. Their basic weighted average share count of the latest filed period is now used; `periods` names the tag. Measured on 503 current S&P 500 members as of 2024-06-03: market cap for 481, up from 444.
+- Fundamentals: `debt_to_equity` was `None` when a company files debt only together with lease obligations, files equity only including noncontrolling interest, or files its debt total only in the annual report (the latest balance sheet with both debt and equity is now used). Same measurement: 400 of 503, up from 268. Missing debt is still never treated as zero.
+
+- Fundamentals: a ticker whose registrant changed (Alphabet/Google, Broadcom/Avago, Exxon Mobil, BlackRock, Disney) had no data before the change, because the SEC ticker map only knows today's registrant. Dates before the change now use the predecessor's filings (`lumibot/fundamentals/company_records.py`, with sources).
+- Fundamentals: companies that file share counts only per class and no weighted average (Berkshire Hathaway, Visa, Constellation Brands) had no market cap. The per-class cover-page counts of the latest report are now added up into a whole-company count (Berkshire Class A counted as 1,500 Class B; other classes one for one). `get_metrics_table` gained a `cik` column so two tickers of one company (GOOGL and GOOG) can be de-duplicated.
+
+### Changed
+- Fundamentals: screens over many companies load much less data. Each company's facts are also saved as a compact file (only the facts the statements and metrics read, with filing dates) in the same local and remote cache (`sec/companyfacts_compact/`), and later runs read that first; the full SEC file is opened only for a fact outside that set. Values are unchanged (tested: identical tables from both paths). Measured for 503 companies: 1,655 MB and 14 s from full files on disk, 16 MB and 5 s from compact files; a new backtest machine with a remote cache reads 14 MB instead of 1,655 MB. Docs: "Fast screens over many companies" in `docsrc/fundamentals.rst`.
+
+### Added
+- Examples: `stock_top_market_cap.py` and `stock_revenue_growth_low_debt.py`, each covered by a full backtest on synthetic data (`tests/test_example_fundamental_screeners.py`). They use the existing `get_metrics_table` and plain pandas; docs: `docsrc/fundamentals.rst` ("Stock screener"). No library behavior changed.
+
 ## 4.6.64 - 2026-11-14
 
 Deploy marker: 666e9485281a89f4ea032684bd21a824cc252f80
@@ -2055,13 +3010,13 @@ Deploy marker: `deploy 4.5.61`
 
 ### Fixed
 - **Long Coinbase/CCXT minute backtests now split provider downloads under the
-  cache limit.** BTC/USDT runs such as Greg's March 8 through May 1 replay
+  cache limit.** BTC/USDT runs such as the perp scalper customer's March 8 through May 1 replay
   request 79,200 one-minute bars, which is larger than LumiBot's 50,000-bar
   per-download guard. The CCXT cache now splits those windows into safe chunks
   instead of failing before Coinbase can page through the historical data.
 
 ### Tests
-- **CCXT cache regression coverage now pins the Greg long-window failure
+- **CCXT cache regression coverage now pins the perp-scalper long-window failure
   shape.** Tests assert a March 8 through May 1 BTC/USDT one-minute request is
   downloaded as a 50,000-minute chunk plus a 29,200-minute chunk and merged into
   one cache coverage range.
@@ -2078,7 +3033,7 @@ Deploy marker: `deploy 4.5.60`
   buckets are still excluded and larger stale gaps still fail.
 
 ### Tests
-- **Greg BTC/USDT regression coverage now pins the 15-minute aggregate edge.**
+- **Perp-scalper BTC/USDT regression coverage now pins the 15-minute aggregate edge.**
   Data entity tests assert crypto `5m` history accepts a 15-minute provider-edge
   gap but still rejects gaps beyond that threshold.
 
@@ -2096,7 +3051,7 @@ Deploy marker: `deploy 4.5.60`
   current data.
 
 ### Tests
-- **Data entity regressions cover the Greg BTC/USDT production edge case.**
+- **Data entity regressions cover the perp-scalper BTC/USDT production edge case.**
   Tests assert sparse Coinbase-style minute data can satisfy `5m` history at the
   current edge, excludes incomplete 5-minute bars, allows short BTC/USDT snapshot
   gaps, and still rejects multi-minute requests past the tolerance.
@@ -2139,7 +3094,7 @@ Deploy marker: `4ca4a2d8`
   BTC/USDT, BTC/USD, and other exact crypto quote pairs are loaded once for the
   requested minute, hour, or day backtest window instead of refetching a moving
   slice at each simulated timestamp. This avoids the repeated current-edge
-  `data unavailable` loop seen in production Greg BTC/USDT validation while
+  `data unavailable` loop seen in production perp-scalper BTC/USDT validation while
   keeping strategy access time-bounded through `Data.get_bars(dt)`.
 - **Full-window routed data loads now stop redundant retries.** Shared routed
   dataframe adapters honor full-window and empty-window markers before fetching
@@ -2168,7 +3123,7 @@ Deploy marker: `deploy 4.5.56`
   incomplete OHLC values.
 
 ### Tests
-- **Data entity regressions cover the Greg BTC/USDT 5-minute boundary.** Tests
+- **Data entity regressions cover the perp-scalper BTC/USDT 5-minute boundary.** Tests
   assert strict Coinbase-style minute data can satisfy a `5m` history request at
   the bucket boundary, does not include the partial current 5-minute candle, and
   still rejects requests beyond the allowed bucket tolerance.
@@ -2206,7 +3161,7 @@ Deploy marker: `deploy 4.5.54`
 ### Docs
 - **Crypto validation docs now record the post-deploy partial-coverage failure.**
   The runbook explains why cache metadata must be derived from real candles and
-  cites the Greg production validation backtest that exposed the issue.
+  cites the perp-scalper production validation backtest that exposed the issue.
 
 ### Tests
 - **CCXT cache regressions now cover partial underfills.** Tests assert a
@@ -2261,7 +3216,7 @@ Deploy marker: `deploy 4.5.52`
   validation note lists BTC/USDT minute/hour/day, ETH/USDT, SOL/USDT, and older
   BTC/USD artifact roots with fill-price, fill-time, cache-coverage, and warm
   cache results.
-- **Greg BTC investigation now records the local execution-path guard.** The note separates the Crypto Plus data-availability issue from the LumiBot no-stale-fill invariant and lists local targeted test evidence.
+- **Perp-scalper BTC investigation now records the local execution-path guard.** The note separates the Crypto Plus data-availability issue from the LumiBot no-stale-fill invariant and lists local targeted test evidence.
 - **Tradier docs now describe OAuth token-file durability.** The broker docs and environment-variable reference explain `TRADIER_TOKEN_PATH` separately from manual `TRADIER_ACCESS_TOKEN` usage.
 - **TQQQ provider-diff investigations now document execution sensitivity.** The
   notes record the IBKR-first strategy direction, v22/v23 experiments, and
@@ -2287,7 +3242,7 @@ Deploy marker: `deploy 4.5.52`
 - **Malformed rebuilt IBKR history windows are terminal no-data windows.** If the Data Downloader exhausts the rebuild path and still returns a malformed IBKR history payload, LumiBot records the requested range as missing instead of repeatedly refetching the same invalid minute window.
 
 ### Docs
-- **Greg BTC stale-fill investigation now documents the S3 cache and Data Downloader root cause.** The note records the bad production BTC cache object, the queued downloader proof that stale crypto tails were marked complete/cacheable, and the required cache quarantine path.
+- **Perp-scalper BTC stale-fill investigation now documents the S3 cache and Data Downloader root cause.** The note records the bad production BTC cache object, the queued downloader proof that stale crypto tails were marked complete/cacheable, and the required cache quarantine path.
 
 ### Tests
 - **Data entity tests now reproduce stale BTC bars inside sparse intraday frames.** Regression coverage asserts strict minute reads reject March BTC data when an April simulation timestamp is requested, while allowing recent bars inside the configured tolerance.
@@ -2302,7 +3257,7 @@ Deploy marker: `pending`
 - **Routed IBKR crypto prices and quotes now reject stale or future intraday frames.** BotSpot Auto crypto routing marks intraday IBKR data as strict, validates full-window coverage before marking crypto/futures series loaded, and prevents `get_last_price()` or `get_quote()` from treating out-of-window cached BTC rows as the current simulation price.
 
 ### Docs
-- **Titus Schwab cancel evidence now records deployment and market-hours retest findings.** The investigation note separates the fixed broker cancel path from the remaining strategy-level Titus risks around fills before cancel, rejected stock hedges, retry behavior, and Schwab option smart-limit support.
+- **Fast-scanner Schwab cancel evidence now records deployment and market-hours retest findings.** The investigation note separates the fixed broker cancel path from the remaining strategy-level customer risks around fills before cancel, rejected stock hedges, retry behavior, and Schwab option smart-limit support.
 
 ### Tests
 - **Tradier OAuth refresh coverage now asserts rotated tokens are reused.** The regression tests verify refresh state is persisted after retry-layer 401 responses.
@@ -2326,7 +3281,7 @@ Deploy marker: `e51a0478`
 - **Schwab cancels now emit order-level diagnostic telemetry.** `Schwab.cancel_order()` logs request metadata, Schwab response status and elapsed time, and a best-effort direct order read after cancel acceptance so support can distinguish missing cancel requests, broker rejection, delayed broker state, and strategy-loop lockups.
 
 ### Tests
-- **Rob-owned Schwab live cancel diagnostics now cover Titus-style fast option cancels.** Local smoke helpers can load the existing gitignored Schwab token and app metadata, submit a nonmarketable option order, cancel by exact order id, confirm broker state, and optionally compare broad order-list timing outside the hot path.
+- **Rob-owned Schwab live cancel diagnostics now cover fast-scanner-style fast option cancels.** Local smoke helpers can load the existing gitignored Schwab token and app metadata, submit a nonmarketable option order, cancel by exact order id, confirm broker state, and optionally compare broad order-list timing outside the hot path.
 
 ## 4.5.45 - Unreleased
 
@@ -2347,7 +3302,7 @@ Deploy marker: `e51a0478`
 - **Scheduled timing setup now works with lightweight strategy stubs.** `StrategyExecutor` falls back to the module logger when a minimal strategy object has no `logger`, restoring existing unit/backtest test compatibility.
 
 ### Tests
-- **Rob-owned Schwab live smoke now mirrors Titus-style option cancel and broker-native hedge structures.** The smoke submits a TSLL option limit order, waits four seconds, cancels and verifies the canceled broker state, then submits/read/cancels OTO and bracket option structures against Schwab.
+- **Rob-owned Schwab live smoke now mirrors fast-scanner-style option cancel and broker-native hedge structures.** The smoke submits a TSLL option limit order, waits four seconds, cancels and verifies the canceled broker state, then submits/read/cancels OTO and bracket option structures against Schwab.
 
 ## 4.5.43 - 2026-06-01
 
@@ -2389,7 +3344,7 @@ Deploy marker: `deploy 4.5.40`
 - **Known Schwab account-history rows are quieter.** Schwab `MUTUAL_FUND` position rows and `EXERCISE` order-history rows are preserved without noisy unknown-warning spam, while truly new/unknown asset and order types still warn and preserve raw broker data.
 
 ### Tests
-- **Schwab live option replace smoke coverage now exercises the Titus failure path.** The live API test submits a TSLL option limit order, reads it directly and from the active order list, replaces it through Schwab's order-replace endpoint, reads the replacement, cancels it, and confirms the canceled state.
+- **Schwab live option replace smoke coverage now exercises the fast-scanner failure path.** The live API test submits a TSLL option limit order, reads it directly and from the active order list, replaces it through Schwab's order-replace endpoint, reads the replacement, cancels it, and confirms the canceled state.
 - **Market-order broad-list miss regression coverage was added.** Unit tests cover active market orders missing from non-empty and empty broker order lists, including direct filled reconciliation and unresolved missing-order terminalization to non-active `UNKNOWN`.
 
 ## 4.5.39 - 2026-05-29
@@ -2773,7 +3728,7 @@ Deploy marker: 61b75f24 (`deploy 4.5.6`)
 ### Changed
 - README restructured for visitor conversion: Quick Start code block, competitor comparison table (LumiBot is the only open-source Python trading library with options support), supported brokers & data sources matrix, migration guide from Backtrader (merged from dev).
 - PyPI metadata overhaul: added 20 search keywords and 12 classifiers (Financial, Investment, AI, Python 3.10-3.12) after being previously empty. Updated package description for search discoverability (merged from dev).
-- Author email updated to rob@botspot.trade; added project_urls for documentation, Discord, and BotSpot platform (merged from dev).
+- Maintainer contact metadata updated and project URLs added for documentation, Discord, and BotSpot platform (merged from dev).
 
 ### Added
 - `docs/MIGRATING_FROM_BACKTRADER.md`: concept mapping and side-by-side code examples for users switching from the now-unmaintained Backtrader library (merged from dev).

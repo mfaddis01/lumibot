@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import base64
+import math
 import time
 import threading
 from collections import Counter
@@ -85,10 +86,30 @@ def _order_leg(*args, **kwargs):
     return OrderLeg(*args, **kwargs)
 
 
-def _create_options_symbol(*args, **kwargs):
-    from lumibot.tools.helpers import create_options_symbol
 
-    return create_options_symbol(*args, **kwargs)
+def _tradier_option_asset(occ_symbol):
+    """Parse a Tradier OCC symbol; weekly index roots map back to the index (SPXW -> SPX)."""
+    from lumibot.tools.index_option_roots import index_underlying_symbol
+
+    asset = Asset.symbol2asset(occ_symbol)
+    underlying = index_underlying_symbol(asset.symbol)
+    if asset.asset_type == Asset.AssetType.OPTION and underlying != asset.symbol:
+        asset = Asset(
+            underlying,
+            asset_type=asset.asset_type,
+            expiration=asset.expiration,
+            strike=asset.strike,
+            right=asset.right,
+            multiplier=asset.multiplier,
+        )
+    return asset
+
+def _create_options_symbol(stock_symbol, expiration_date, *args, **kwargs):
+    """OCC symbol for Tradier; index weeklies use their weekly root (SPX -> SPXW)."""
+    from lumibot.tools.helpers import create_options_symbol
+    from lumibot.tools.index_option_roots import index_option_root
+
+    return create_options_symbol(index_option_root(stock_symbol, expiration_date), expiration_date, *args, **kwargs)
 
 
 def _botspot_force_broker_token_refresh() -> bool:
@@ -134,6 +155,7 @@ class Tradier(Broker):
 
 
     POLL_EVENT = "poll"
+    ACCOUNT_HISTORY_RESOLUTIONS = frozenset({"day"})
     CASH_ACTIVITY_TYPES = (
         "ach",
         "wire",
@@ -1075,8 +1097,34 @@ class Tradier(Broker):
         return cash, positions_value, portfolio_value
 
     def get_historical_account_value(self):
-        logger.error("The function get_historical_account_value is not implemented yet for Tradier.")
-        return {"hourly": None, "daily": None}
+        """Return Tradier's dated account-equity observations at daily resolution."""
+        response = self.tradier.account.request(
+            endpoint=f"v1/accounts/{self._tradier_account_number}/historical-balances",
+            params={"period": "ALL"},
+        )
+        balances = response.get("historical_balances", response)["balances"]
+        if balances is None or balances == "null":
+            balances = []
+        if not isinstance(balances, list):
+            raise ValueError("Tradier returned an invalid balance history")
+        values_by_date = {}
+        for balance in balances:
+            date = balance["date"]
+            if not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+                raise ValueError("Tradier returned an invalid account balance date")
+            value = float(balance["value"])
+            if not math.isfinite(value):
+                raise ValueError("Tradier returned an invalid account balance value")
+            values_by_date[datetime.date.fromisoformat(date)] = value
+
+        dates = sorted(values_by_date)
+        return {
+            "day": pd.DataFrame(
+                {"equity": [values_by_date[date] for date in dates]},
+                # UTC midnight encodes the provider's date. It is not a quote timestamp.
+                index=pd.to_datetime(dates, utc=True),
+            )
+        }
 
     @staticmethod
     def _extract_history_amount(row: dict) -> float:
@@ -1721,7 +1769,7 @@ class Tradier(Broker):
 
         if raw_option_symbol:
             try:
-                asset = Asset.symbol2asset(raw_option_symbol)
+                asset = _tradier_option_asset(raw_option_symbol)
             except Exception:
                 asset = Asset(raw_symbol or raw_option_symbol, asset_type=Asset.AssetType.UNKNOWN)
                 self._attach_tradier_parse_metadata(
@@ -1744,7 +1792,7 @@ class Tradier(Broker):
 
         if raw_asset_type_key == "option":
             try:
-                asset = Asset.symbol2asset(raw_symbol)
+                asset = _tradier_option_asset(raw_symbol)
             except Exception:
                 logger.warning(
                     "Could not parse Tradier option symbol for %s; preserving broker row as unknown.",
@@ -1821,7 +1869,7 @@ class Tradier(Broker):
             )
 
         normalized_symbol = self._normalize_symbol_for_internal(raw_symbol, asset_type=Asset.AssetType.STOCK)
-        asset = Asset.symbol2asset(normalized_symbol)
+        asset = _tradier_option_asset(normalized_symbol)
         return self._attach_tradier_parse_metadata(
             asset,
             raw_asset_type=raw_asset_type,

@@ -8,10 +8,56 @@ A backtest only knows each bar's open, high, low and close. It does not know the
 order in which prices traded inside the bar. These are the rules LumiBot uses so
 results are not better than live trading would have been.
 
+How backtest orders fill: always the next price after the order
+---------------------------------------------------------------
+
+An order fills at the next available price **after** the order time. Never at a price from
+before the order. This is how a real broker works: you cannot buy at a price that already
+went by.
+
+* A market order fills at the open of the first bar that opens at or after the order time.
+* An order placed while the market is closed fills at the next session's open.
+* The data your strategy reads follows the same clock: a bar is readable only after it has
+  ended, so its high, low and close are never seen early.
+
+Stock on daily bars. A daily bar has only the day's open (09:30) and close (16:00). An order
+placed before the open fills at that day's open. An order placed on a Saturday fills at
+Monday's open. By the contract, an order placed at noon should fill at the close (the next
+price after noon), not at the open, which was two and a half hours earlier.
+
+24/7 market (crypto, perpetuals) on daily bars. A daily bar covers one UTC day and starts at
+00:00 UTC (19:00 or 20:00 the evening before in New York). A strategy that wakes at 00:00 New
+York time on November 1 is four hours into the November 1 UTC day. Its market order fills at
+the open of the November 2 UTC day, the next bar after the order. The newest bar it can read
+is October 31, the last UTC day that has ended.
+
+Known gaps (found November 28, 2026, not yet changed). In these cases a backtest still fills
+at a price from before the order:
+
+* Daily stock bars, order placed during the session (for example at noon): it fills at that
+  day's open instead of its close.
+* Minute bars, order placed after the last bar of the session (for example at 17:00 on stock
+  or futures data with a gap): it fills at once at the open of the last bar before the order
+  instead of the next session's open.
+
+``tests/test_backtest_fill_timing_invariants.py`` checks this contract for every offline data
+source, asset class and bar size, and lists these gaps so a fix shows up there.
+
 Market orders
 -------------
 
 A market order fills at the open of the next bar after it is submitted.
+
+Partial executions
+------------------
+
+When a data source supplies a partial execution quantity, the unfilled remainder
+stays eligible on later bars until the order fills or is canceled. Each execution
+is capped at the quantity still open, and the order becomes filled when the total
+executed quantity reaches its requested size. Its average fill price includes all
+executions, weighted by their quantities. Quantity-based fees use each actual
+execution quantity, including the final remainder. This also applies to an OCO
+child; its sibling cancellation behavior is unchanged.
 
 Limit orders
 ------------
@@ -19,6 +65,18 @@ Limit orders
 * If the bar opens at or better than your limit (a gap), the order fills at the open.
 * Otherwise, if the limit price is inside the bar's range, it fills at the limit price.
 * Otherwise it keeps waiting.
+
+When the data has a bid and ask on each bar (common for futures, crypto and options), a
+limit that can trade against the quote (a buy at or above the ask, a sell at or below the
+bid) fills at the quote. A limit the quote does not reach is still checked against the
+bar's traded range with the rules above, because the order rests through the whole bar.
+A strategy that cancels and re-places its limit every bar therefore fills on the bar
+that trades through its price, just like it would live. ``IOC`` and ``FOK`` orders are
+the exception: they are canceled if the quote does not fill them.
+
+Before 4.6.93 a limit on quoted bars was compared only with the quote, so a limit below
+the quote never filled even when the bar traded through it. Backtests that use limit
+orders on quoted data may now show fills they did not show before.
 
 Stop orders
 -----------
@@ -98,6 +156,11 @@ The fill rules are the ones above, bar by bar:
 Your strategy's ``on_filled_order`` runs at the time of the fill. An order it places
 there is processed on the next bar.
 
+Aware timestamps may use ``datetime.timezone``, ``zoneinfo`` or ``pytz``. The broker
+preserves their absolute instant when advancing its clock, including a configured
+end bound in another timezone after a resting order fills. The clock still stops
+at that configured end; timezone conversion does not extend the backtest window.
+
 What bars are used:
 
 * The bars the backtest already fills that order from. Nothing extra is downloaded.
@@ -147,7 +210,13 @@ it uses, in this order:
      forward price implied by calls and puts that traded at the same strike.
    * Otherwise it uses the implied volatility backed out from the contract's own most
      recent real trade. If the contract never traded, it uses the nearest strike with the
-     same expiry and type.
+     same expiry and type. A deep in-the-money contract often last traded at, or a little
+     below, what it was worth in the money at that bar's underlying price, so no volatility
+     explains the trade. That trade carried no time value, and the estimate carries none
+     either: the contract is valued at what it is worth in the money at the current
+     underlying price. (Before 4.6.79 such a contract got no estimate, so its order, and
+     any package containing it, never filled; a spread could not be closed on its expiry
+     day.) A last trade above anything a volatility can reach still gets no estimate.
 
    Only trades that happened before the fill bar are used, and nothing extra is downloaded
    for this. The estimate is used as computed: no penalty is added. If you want estimated
@@ -157,7 +226,9 @@ it uses, in this order:
 Every option fill is marked in the trades file (``price_source`` is ``quote``, ``trade``
 or ``estimated``), and ``data_provenance.json`` counts them under ``optionFillPrices``.
 If no price can be found (for example nothing has traded yet in that expiry), the order
-keeps waiting.
+keeps waiting. When the contract expires first, the order is canceled at expiry with
+the reason on the order (``[OPTION_EXPIRY][CANCEL]`` in the log), as a broker would; a
+multi-leg order is canceled whole.
 
 Spreads and condors: submit all legs as one order
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -236,3 +307,93 @@ call settles for +10.00 and the short call for -5.00, so the spread pays 5.00 pe
 
 Options that deliver in one direction only (a single long call, a covered call, a
 cash-secured put) keep the normal exercise and assignment behavior.
+
+Cash-settled index options (for example SPX and SPXW) always settle in cash at intrinsic
+value against the index's closing level on the expiry day. Settlement uses the same-day
+close, never the next day's. Contracts settled from the morning opening value (AM-settled
+monthlies) also use that day's close, because the official opening settlement value is
+not in the price data; treat AM-settled results as approximate.
+
+Index and stock prices during the day
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+In an intraday backtest that routes stocks or indexes to another provider (for example
+``{"default": "alpaca", "index": "ibkr"}``), ``get_last_price()`` on the underlying uses
+intraday bars, so the price moves during the session. If the provider has no intraday
+bars for that symbol, the last completed daily close is used and the log says so once
+(``[ROUTED][INTRADAY_UNAVAILABLE]``). Daily backtests use daily bars.
+
+How open positions are valued between fills
+--------------------------------------------
+
+The account value in a backtest uses, for each open position, in this order:
+
+1. the current price from the data source,
+2. the last real price seen for that asset earlier in the run (thinly traded options can go
+   days without a trade),
+3. the position's own fill price, when no market price has been seen since it was opened.
+
+Rule 3 matters right after a multi-leg option order fills: every leg is valued from the moment
+of the fill until its own first market price arrives, so the account value never counts only
+some legs of a new spread. A position with no known price at all is left out and a warning is
+logged. None of these valuation prices creates a bar, a trade or a fill.
+
+Option legs are valued for the same moment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Two option contracts rarely trade in the same bar. If each held contract were simply valued at
+its last trade, one leg of a spread could be priced from this bar and the other from hours or a
+day earlier, while the stock moved in between. The account value would then jump for one row
+and come back, and a spread could appear to be worth more than the distance between its strikes.
+
+So, for every held option contract, on every valuation:
+
+1. A real quote or a real trade **on the valuation bar** is used as it is.
+2. Otherwise the contract is valued at a model estimate **for that moment**: the underlying's
+   price now, and the volatility implied by the contract's own last real trade (together with
+   the underlying's price in the bar of that trade). A last trade that no volatility explains
+   is treated as having had no time value.
+
+A price from an earlier bar is never used as if it were current.
+
+Daily bars need one more rule. A daily bar has no time of day: its open is the day's first
+trade, whenever that happened. So on daily bars a contract's bar for today counts as a real
+price only after the session has closed (its close). During the session the contract is
+estimated from earlier sessions and the underlying's price now, and today's bar is never read
+before the open. Before the open, a contract that traded in the last completed session keeps
+that real close.
+
+``data_provenance.json`` counts how held contracts were valued under ``optionValuationMarks``
+(``real`` and ``estimated``, one count per contract per valuation). Estimates only affect the
+account value between trades (and so the drawdown shown). Fills, the trade log and cash are not
+changed, so the profit of a closed position is the same.
+
+Limit to know: on daily bars the closing price of each leg is still that leg's last trade of the
+day, and two legs' last trades can be minutes or hours apart. Minute bars do not have this limit.
+
+Market-On-Open (``opg``) and Market-On-Close (``cls``) orders
+--------------------------------------------------------------
+
+Orders submitted with ``time_in_force="opg"`` (Market-On-Open) or ``time_in_force="cls"``
+(Market-On-Close) follow live auction semantics and the strict next-price rule:
+
+- **``opg`` (Market-On-Open):** fills at the opening price of the first eligible session bar at or
+  after order submission, matching live opening-auction behavior. Mid-session bid/ask quote fill
+  shortcuts are skipped so an ``opg`` order never fills at an arbitrary intraday quote.
+- **``cls`` (Market-On-Close):** fills at the closing price of the current (unfinished) session
+  bar when submitted before the close, or the next session's close when submitted after the close.
+  It never fills at a closing price from a bar the strategy has already observed (no look-ahead),
+  and mid-session quote fill shortcuts are skipped.
+
+Synthetic option quotes and ``estimated_smart_limit`` provenance
+----------------------------------------------------------------
+
+When a data provider supplies real option bid/ask quotes (``bid > 0`` and ``ask >= bid``),
+``BacktestingBroker.get_quote()`` returns the real quote unchanged. When a trade-bar-only option
+feed (such as Alpaca historical option bars) has no bid/ask, LumiBot derives a calibrated synthetic
+``{bid, ask}`` around the observed trade price (or Black-Scholes forward mark) so ``SMART_LIMIT``
+orders can simulate realistic spread crossing. Every such quote carries
+``raw_data["synthetic_quote"] = True``, and every fill relying on a synthetic quote is explicitly
+labeled ``estimated_smart_limit`` in the trade log and counted under ``estimated`` in
+``data_provenance.json``.
+

@@ -12,6 +12,16 @@ futures wallet for it: margin is reserved (not spent), profit and loss settles
 in the contract's settlement coin, funding is charged or paid at each real
 settlement, and a position that runs out of collateral is liquidated.
 
+A liquidated position is closed at its **liquidation price**: the price where the
+position's collateral plus its profit and loss meets its maintenance margin
+(isolated margin: the margin set aside for that position; cross margin: the whole
+futures wallet). Liquidation is checked on closed candles, so the candle that shows
+the breach may already be far past that price; the fill still uses the liquidation
+price, so a backtest never loses more than the collateral at risk, as on an
+exchange. The fill row in the trade log has ``price_source`` set to ``liquidation``,
+and the ``liquidation`` event in ``perpetual_events`` records both ``price`` (the
+liquidation price) and ``trigger_mark`` (the mark that showed the breach).
+
 Ways to get perpetual data
 --------------------------
 
@@ -22,11 +32,11 @@ Ways to get perpetual data
    * - Source
      - What you get
      - How to choose it
-   * - ``CcxtBacktesting``
-     - Perpetual candles, contract terms and funding history from any CCXT
-       exchange that lists the contract and supports ``fetchFundingRateHistory``
-     - ``datasource_class=CcxtBacktesting`` with ``exchange_id``, and an asset such
-       as ``Asset("BTC/USDT:USDT", "crypto_future")``
+   * - CCXT, direct or routed
+     - The selected exchange's perpetual candles and contract terms, plus
+       published funding and historical marks where its public API supports them
+     - ``datasource_class=CcxtBacktesting`` with ``exchange_id``, or a route such
+       as ``{"crypto_future":"phemex"}``; keep the full settlement symbol
    * - Binance public bulk files (routed backtests)
      - Binance USD-M perpetual candles, hourly mark prices and settled funding,
        from the public file archive. No API key
@@ -35,14 +45,93 @@ Ways to get perpetual data
      - Bitunix perpetual candles, contract terms and settled funding (rate and
        mark price at settlement). Public endpoints, no API key
      - ``BACKTESTING_DATA_SOURCE='{"crypto_future":"bitunix", ...}'``
-   * - Spot proxy (routed backtests, other providers)
-     - Spot candles of the same coin. No contract terms and no funding, so
-       perpetual orders are rejected with "Derivative contract terms are
-       unavailable"
-     - Any other ``crypto_future`` route, for example ``"coinbase"`` or ``"ibkr"``
+   * - Spot-only sources
+     - No native perpetual contract terms or funding. A spot pair cannot stand
+       in for an inverse or linear perpetual
+     - An exchange that lists only the spot instrument, or a spot-proxy route
+       such as ``"ibkr"``; select a venue that actually lists the contract
 
 Data sources
 ------------
+
+**Native CCXT perpetuals** preserve the exchange's complete instrument identity,
+including its quote currency, settlement currency, contract size and native
+quantity units. Routed CCXT history uses the same metadata and funding owner as
+``CcxtBacktesting``; it does not turn the requested contract into a spot pair.
+Both inverse and linear products use provider metadata rather than a guessed
+currency suffix. For example, Phemex's ``BTC/USD:BTC`` is priced in USD, settles
+in BTC and has a USD face value per contract; ``BTC/USDT:USDT`` settles in USDT.
+Choose a reporting wallet deliberately; a BTC balance is not a dollar balance.
+Give ``budget`` in that wallet's units, or declare the original denomination and
+your supplied conversion rate with :ref:`explicit starting-capital conversion
+<backtest-budget-conversion>`. This never converts live collateral automatically.
+
+If the process selects automatic ``public`` crypto routes, the existing
+``exchange_id`` backtest option selects the requested CCXT venue without changing
+that process's provider map:
+
+.. code-block:: python
+
+   MyStrategy.backtest(datasource_class=None, exchange_id="phemex",
+                       quote_asset=Asset("BTC", "crypto"), budget=0.1,
+                       benchmark_asset=None)  # 0.1 BTC, not USD 0.1
+
+With no exchange option, the automatic route keeps its Coinbase/Binance defaults.
+An explicit provider route such as ``{"crypto_future":"binance"}`` remains
+authoritative. ``Asset`` has no ``exchange`` constructor field; declare this
+venue through the supported backtest option, not by attaching an attribute.
+
+.. note::
+
+   Benchmark for crypto-only backtests: when every asset a routed backtest trades or loads is crypto or a
+   perpetual, a stock benchmark (the default ``SPY``) is read from the public daily series instead of the
+   stock data route, so the comparison line can never hold up the run. ``benchmark_asset="BTC"`` (a coin the
+   strategy trades) means that coin. ``benchmark_asset=None`` turns the benchmark off.
+
+
+``PerpetualDataUnavailable`` describes the selected source's limitation, not
+every venue's capability. A Binance USD-M rejection does not rule out native
+CCXT history for the requested contract; the chosen venue must list that exact
+contract and supply its required data. Keep its intended quote and settlement
+currency: selecting a USDT contract changes a USD/inverse instrument.
+
+.. code-block:: bash
+
+   export BACKTESTING_DATA_SOURCE='{"crypto_future":"phemex","crypto":"coinbase","default":"ibkr"}'
+
+.. code-block:: python
+
+   # Public instrument metadata determines native contract units.
+   perp = Asset("BTC/USD:BTC", "crypto_future", leverage=3)
+   terms = self.broker.get_contract_spec(perp)
+   quantity = self.get_quantity_for_notional(perp, 1000, price=50000)
+   # On a USD 1-face inverse contract this is 1000 contracts, not 0.02 BTC.
+
+Phemex's public, explicitly bounded history endpoint serves its perpetual trade
+and metadata-named mark series. The existing provider parser preserves its native
+price scales. Funding uses the public V2 history endpoint and the product's
+funding-series metadata. Historical marks use the minute's opening observation
+at a settlement boundary, never that minute's later close. Unsupported or missing
+marks remain unavailable; traded prices are not relabeled as provider marks.
+Legacy product metadata expresses the funding interval in hours; newer product
+metadata uses seconds. LumiBot normalizes both before reporting uncovered
+funding windows, so an eight-hour interval is not treated as eight seconds.
+Payment timestamps and rates are unchanged; missing history remains unavailable.
+
+The shared cache separates exchange, full contract identity, bar size and trade
+versus mark data. Public market metadata is shared across instances with a
+one-hour refresh. Funding stays a sparse timestamped event series in shared UTC
+month partitions, preserving actual payment timestamps and rates. Missing or
+failed history is not cached as zero funding or filled with invented events.
+
+Limits: exchange history retention and rate limits apply. Current product
+metadata is not an archive of historical contract specification changes. A
+provider may expose candles without funding or historical marks; that missing
+capability remains visible and does not qualify another venue or a spot proxy.
+No authenticated account endpoint is needed for these public data reads.
+See Phemex's `Public Contract API documentation
+<https://github.com/phemex/phemex-api-docs/blob/master/Public-Contract-API-en.md>`_
+for its product fields, history requests and provider limits.
 
 **Binance bulk files** (``"binance"``) read the public archive at
 ``data.binance.vision``, the same files anyone can download. Every file is checked
@@ -52,9 +141,31 @@ against its published SHA-256 checksum before it is used.
   listing on Binance (BTCUSDT 1-minute bars from September 2019): 1-minute, hourly
   and daily candles, hourly mark prices and every funding settlement. The same route
   also serves spot crypto when ``crypto`` is routed to ``binance``.
-- **One-day lag:** Binance publishes each day's file the next day. A backtest that
-  ends after the last published day stops up front and names that day; nothing is
-  filled in. End the backtest on or before yesterday (UTC).
+- **Coin-margined (inverse) perpetuals:** ``BTCUSD``, ``BTCUSD_PERP`` or
+  ``BTC/USD:BTC`` read Binance COIN-M files (``BTCUSD_PERP``): candles, hourly mark
+  prices and funding where Binance has published it. Each contract is worth a fixed
+  USD amount (100 USD for BTC, 10 USD for every other coin) and settles in the coin,
+  so fund the coin wallet: ``quote_asset=Asset("BTC", "crypto")`` with the budget in
+  BTC. Quantities are numbers of contracts. Months Binance has not published funding
+  for are recorded as ``funding_not_published``, never invented.
+- **One-day lag:** Binance publishes each day's file the next day. A backtest stops
+  before trading when its requested end is more than one bar beyond the end of
+  the last returned candle; nothing is filled in.
+  Compare exact timestamps, rather than assuming yesterday in your local timezone
+  is fully published. A local calendar day can extend into the next UTC day.
+- **Daily bars are UTC days, shown only once finished.** A crypto or perpetual daily
+  bar covers one UTC day and is labeled with the time that day opened (00:00 UTC,
+  which is 19:00 or 20:00 the evening before in New York). ``get_historical_prices(asset,
+  n, "day")`` returns a day only after it has ended, so a strategy that wakes at 23:00
+  New York time (04:00 UTC) gets yesterday's UTC day as its newest bar, never the day
+  that opened four hours ago. Asking for ``n`` bars returns ``n`` finished days. Use the
+  current price (``get_last_price``) for the price right now. A market order in a daily
+  backtest fills at the open of the next UTC day after the order time, never at a price
+  from before the order.
+- **Newly published files are retried.** The shared cache covers only the candles
+  Binance actually returned. If a daily file was missing on an earlier run, a later
+  run requests that missing tail again, including a partial final UTC day. Existing
+  cached candles are kept; unavailable prices are never filled or substituted.
 - **Funding is published monthly.** Funding is the exchange's own historical rate,
   charged at Binance's mark price at each settlement. Settlements in the current
   month are not published yet, so they are not charged; the log and the data
@@ -67,8 +178,40 @@ against its published SHA-256 checksum before it is used.
 - **Contract names:** some low-priced coins trade per 1000 units (``1000PEPEUSDT``);
   use that name, and quantities are in those units. Delisted or renamed contracts
   have no newer files and stop with ``contract_not_listed``.
-- **Not covered:** coin-margined (inverse) contracts and dated futures.
+- **Not covered:** dated futures.
 - The live Binance API is not used, so this works where that API is blocked.
+
+When an unpublished tail stops a perpetual backtest, catch
+``PerpetualDataUnavailable`` to inspect its ``observed_request_tail`` attribute.
+The same object is included in the existing ``PERPETUAL_DATA_UNAVAILABLE`` JSON
+line in the error message:
+
+.. code-block:: python
+
+   from datetime import datetime
+   from lumibot.backtesting.routed_backtesting import PerpetualDataUnavailable
+   from lumibot.entities import Asset
+
+   try:
+       MyStrategy.backtest(
+           None, datetime(2026, 8, 1), datetime(2026, 8, 8),
+           quote_asset=Asset("USDT", "crypto"), benchmark_asset=None,
+       )
+   except PerpetualDataUnavailable as error:
+       tail = error.observed_request_tail
+       if tail is not None:
+           print(tail["requested_end"], tail["requested_timezone"])
+           print(tail["last_bar_open"], tail["observed_end_exclusive"])
+
+The fields describe this request only (``scope="returned_request"``):
+``requested_start`` and ``requested_end`` are the exact simulation boundaries in
+UTC; ``requested_timezone`` retains the requested end's timezone;
+``fetch_start`` includes any earlier indicator lookback; ``first_bar_open`` and
+``last_bar_open`` name the returned candles; ``bar_duration_seconds`` defines
+their width; and ``observed_end_exclusive`` is the end of the last returned
+candle. These facts are not global archive availability and do not prove there
+are no gaps between the first and last candle. Other failures leave the
+attribute ``None``. LumiBot does not change your dates or choose another source.
 
 **Public crypto data, split by quote** (``"public"``). One route for spot and
 perpetuals that serves what the strategy asked for:
@@ -76,6 +219,7 @@ perpetuals that serves what the strategy asked for:
 - USD (and EUR, GBP) pairs such as ``BTC/USD``: Coinbase public candles.
 - USDT, USDC and FDUSD pairs such as ``BTC/USDT``: Binance bulk spot files.
 - USDT- and USDC-margined perpetuals such as ``BTCUSDT``: Binance USD-M bulk files.
+- Coin-margined perpetuals such as ``BTCUSD``: Binance COIN-M bulk files.
 
 Every source on this route is public: no API key, no broker account and no
 Data Downloader. The data provenance names the exchange and the symbol served
@@ -172,6 +316,14 @@ Things to know:
   other ``crypto_future`` routing values and what each provides. The exception is
   ``lumibot.backtesting.routed_backtesting.PerpetualDataUnavailable`` with the same
   values as attributes.
+- **A window that ends after the last published Binance day runs to the last bar.**
+  Binance publishes each day's bulk file about one day later, so a request that
+  ends "today" or "yesterday" reaches past the data. The backtest now runs to the
+  last published bar instead of failing, and the data provenance ``notices`` list
+  a ``data_ends_before_requested_end`` entry that says plainly "Data for SYMBOL
+  ends on DATE" with the requested end. No bar after that point is filled,
+  repeated or invented. A window that starts after the last published bar still
+  stops with ``PERPETUAL_DATA_UNAVAILABLE``.
 - **Missing funding history is reported, not treated as zero.** Bitunix funding
   history starts on 2024-03-04. When a position is held where the source has no
   funding settlements, nothing is charged there and the run says so in its log
@@ -188,3 +340,5 @@ Things to know:
   assumptions in its log.
 - Candles are cached in LumiBot's shared bar cache when it is enabled, so a
   second run of the same window does not download them again.
+
+Provider data-use terms apply to API access and cache reuse; confirm the provider grants the rights required before redistributing market data.

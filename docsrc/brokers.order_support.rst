@@ -69,6 +69,7 @@ Bitunix                               Native  Native  No      No          No    
 ProjectX                              Native  Native  Native  No          No        Simulated  No      No            No
 Interactive Brokers (Client Portal)   Native  Native  Native  Native      Native    No         No      No            No
 CCXT exchanges                        Native  Native  Native  Native      Some      No         No      No            No
+MetaMask                              Native  Native  Native  Native      No        Native     Native  No            Native
 ====================================  ======  ======  ======  ==========  ========  =========  ======  ============  ======
 
 ``tests/test_broker_order_support.py`` fails if this table and the brokers' declarations
@@ -100,7 +101,12 @@ Notes
   Binance for percent, Bybit for amount); ``supports_order`` answers per exchange.
   Brackets, OTO and OCO are refused; pass the exchange's own attached take-profit or
   stop-loss fields through ``custom_params`` instead.
-* **Interactive Brokers (TWS), Kalshi, Polymarket and MetaMask** have not declared their
+* **MetaMask:** applies to ``MODE="perp"`` (Hyperliquid perpetuals with
+  ``asset_type="crypto_future"``). Market, limit, stop, stop-limit, bracket, OTO, and OCO
+  orders are sent natively using Hyperliquid trigger and grouped TP/SL orders. Trailing
+  stops and trailing legs are refused. ``MODE="spot"`` refuses standard orders and exposes
+  exact-input swaps via ``broker.swap(...)`` instead.
+* **Interactive Brokers (TWS), Kalshi and Polymarket** have not declared their
   order support yet, so ``supports_order`` answers ``"unknown"`` for them.
 
 If your strategy is not running all the time
@@ -185,3 +191,16 @@ Is it safe to run my strategy on a schedule instead of all the time?
 For native orders, yes: they keep working at the broker while the strategy is stopped.
 Simulated orders, such as ProjectX bracket exits and smart limit re-pricing, stop while
 the strategy is not running. See the restart table above.
+
+How can a platform list every order a broker supports without connecting to it?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Call the class method ``Broker.order_capabilities(execution_mode="strategy")`` on a broker
+class, for example ``ProjectX.order_capabilities()``. It makes no network calls and needs no
+credentials. It returns plain JSON: ``orderTypes``, ``orderClasses``, ``atomicMultileg``, a
+``features`` map with ``status``, ``supportedInMode`` and a plain ``reason`` for each order
+type and class, and ``byAsset`` overrides.
+
+Use ``execution_mode="single_trade"`` for a one-shot order that is sent once with no running
+strategy behind it. In that mode only native features count as supported, because simulated
+features (such as ProjectX bracket exits) need a running strategy to manage them.

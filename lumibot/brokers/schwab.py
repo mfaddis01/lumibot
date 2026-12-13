@@ -204,6 +204,94 @@ def _start_schwab_proactive_token_refresh(
     return stop_event
 
 
+def _install_schwab_unauthorized_refresh(
+    oauth_session,
+    token_dict_for_session: dict,
+    refresh_kwargs: dict,
+    update_token_callback,
+) -> None:
+    """Refresh once and retry once when Schwab rejects the access token (401).
+
+    oauthlib refreshes only when its own clock says the token expired. Schwab
+    can still answer 401 earlier (clock drift, a token rotated elsewhere, a
+    revoked access token). Without this the request fails until restart. The
+    wrapper exchanges the refresh token one time and repeats the request one
+    time. A failed refresh, or a second 401, is returned to the caller as is:
+    no loop and no hidden success.
+    """
+    original_request = getattr(oauth_session, "request", None)
+    if not callable(original_request):
+        return
+    refresh_lock = threading.Lock()
+
+    def _refresh_after_unauthorized(rejected_access_token):
+        with refresh_lock:
+            # Another thread (or the proactive refresher) may already have
+            # rotated the token while this request was in flight.
+            if token_dict_for_session.get("access_token") != rejected_access_token:
+                return True
+            refresh_token_value = token_dict_for_session.get("refresh_token")
+            if not refresh_token_value:
+                return False
+            try:
+                refreshed = oauth_session.refresh_token(
+                    oauth_session.auto_refresh_url,
+                    refresh_token=refresh_token_value,
+                    **refresh_kwargs,
+                )
+                if not isinstance(refreshed, dict) or not refreshed.get("access_token"):
+                    raise RuntimeError("refresh response did not include access_token")
+                update_token_callback(refreshed)
+            except Exception as exc:
+                logger.error(
+                    f"[Schwab] Access token was rejected (HTTP 401) and the token refresh failed "
+                    f"({exc.__class__.__name__}); complete normal Schwab reauthorization if this continues."
+                )
+                return False
+            logger.info("[Schwab] Access token was rejected (HTTP 401); refreshed it and retrying the request once.")
+            return True
+
+    def _request_with_unauthorized_refresh(*args, **kwargs):
+        sent_access_token = token_dict_for_session.get("access_token")
+        response = original_request(*args, **kwargs)
+        if getattr(response, "status_code", None) != 401:
+            return response
+        if not _refresh_after_unauthorized(sent_access_token):
+            return response
+        return original_request(*args, **kwargs)
+
+    oauth_session.request = _request_with_unauthorized_refresh
+
+
+def _schwab_error_reason(error_data, limit: int = 500) -> str:
+    """Join the human-readable reasons in a Schwab error body.
+
+    Schwab order errors arrive as ``{"message": ..., "errors": [...]}`` or as
+    ``{"errors": [{"title": ..., "detail": ...}]}``. The specific reason (for
+    example a short-sale borrow rejection) is often only in ``errors``, so a
+    caller that reads ``message`` alone hides why the order failed.
+    """
+    if not isinstance(error_data, dict):
+        return ""
+    parts = []
+
+    def _add(value):
+        text = str(value).strip() if value is not None else ""
+        if text and text not in parts:
+            parts.append(text)
+
+    _add(error_data.get("message"))
+    errors = error_data.get("errors")
+    if isinstance(errors, (list, tuple)):
+        for item in errors:
+            if isinstance(item, dict):
+                _add(item.get("detail") or item.get("message") or item.get("title"))
+            else:
+                _add(item)
+    reason = "; ".join(parts)
+    return reason[:limit]
+
+
 def _is_external_schwab_token_file_valid(token_path: Path) -> bool:
     if not token_path.exists():
         return False
@@ -284,6 +372,13 @@ def _apply_external_schwab_token_to_session(oauth_session, token: dict) -> None:
             pass
 
 
+def _index_underlying_symbol(symbol):
+    """Lazy wrapper: keeps index_option_roots (datetime, typing) out of the startup import path."""
+    from lumibot.tools.index_option_roots import index_underlying_symbol
+
+    return index_underlying_symbol(symbol)
+
+
 class SchwabTokenPersistenceError(RuntimeError):
     """Raised when a refreshed Schwab OAuth token cannot be durably written."""
 
@@ -311,6 +406,13 @@ class Schwab(Broker):
                          "was sent."),
         "stop_limit_leg": ORDER_NATIVE,
     }
+
+    # If Schwab keeps reporting WORKING/NEW across this many consecutive polls
+    # (or for this many seconds) after a local cancel request without moving to
+    # PENDING_CANCEL/CANCELED, treat the local CANCELLING state as stale and
+    # revert to NEW/PARTIALLY_FILLED so strategies can safely retry cancellation.
+    _SCHWAB_CANCELLING_STALE_POLLS = 3
+    _SCHWAB_CANCELLING_STALE_SECONDS = 30.0
 
 
     NAME = "Schwab"
@@ -382,12 +484,10 @@ class Schwab(Broker):
         if not hasattr(self, "_schwab_rate_limit_attempts"):
             self._schwab_rate_limit_attempts = {}
 
-        retry_after = None
+        from lumibot.tools.http_retry_after import retry_after_seconds
+
         headers = getattr(response, "headers", {}) or {}
-        try:
-            retry_after = float(headers.get("Retry-After"))
-        except (TypeError, ValueError):
-            retry_after = None
+        retry_after = retry_after_seconds(headers)
         attempts = int(self._schwab_rate_limit_attempts.get(endpoint_family, 0)) + 1
         self._schwab_rate_limit_attempts[endpoint_family] = attempts
         if retry_after is None:
@@ -398,6 +498,92 @@ class Schwab(Broker):
             f"[SchwabLifecycle] event=broker.rate_limited endpoint_family={endpoint_family} "
             f"retry_after_seconds={retry_after:.3f}"
         )
+
+    def _schwab_rate_limit_remaining(self, endpoint_family: str) -> float:
+        deadlines = getattr(self, "_schwab_rate_limit_deadlines", {})
+        return max(0.0, float(deadlines.get(endpoint_family, 0.0)) - self._schwab_now_value())
+
+    def _account_snapshot_seconds(self) -> float:
+        raw = os.environ.get("SCHWAB_ACCOUNT_SNAPSHOT_SECONDS", "1.0")
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 1.0
+
+    def _account_with_positions(self):
+        """One ``get_account(POSITIONS)`` answer shared by balances and positions.
+
+        A trading iteration reads the account for cash/portfolio value and again
+        for positions (and again when held trades arrive mid-sync). The same
+        successful answer is reused for ``SCHWAB_ACCOUNT_SNAPSHOT_SECONDS``
+        (default 1.0; 0 turns reuse off) and dropped on every order/fill
+        reconciliation, submit and cancel, so a fill is never read from an old
+        snapshot.
+        """
+        seconds = self._account_snapshot_seconds()
+        now = time.monotonic()
+        epoch = getattr(self, "_account_snapshot_epoch", 0)
+        cached = getattr(self, "_account_snapshot", None)
+        if (seconds > 0 and cached is not None and cached[2] == epoch
+                and 0 <= now - cached[0] < seconds):
+            return cached[1]
+        self._schwab_pace("account")
+        epoch_before = getattr(self, "_order_activity_epoch", 0)
+        response = self.client.get_account(self.hash_value, fields=[self.client.Account.Fields.POSITIONS])
+        if getattr(response, "status_code", None) == 200:
+            self._note_account_read_ok(epoch_before)
+        if getattr(response, "status_code", None) == 200 and seconds > 0:
+            self._account_snapshot = (now, response, epoch)
+        return response
+
+    def _drop_account_snapshot(self) -> None:
+        self._account_snapshot_epoch = getattr(self, "_account_snapshot_epoch", 0) + 1
+        self._account_snapshot = None
+
+    def _invalidate_order_caches(self):
+        self._drop_account_snapshot()
+        super()._invalidate_order_caches()
+
+    def _process_trade_event(self, stored_order, type_event, *args, **kwargs):
+        # A fill or order status change moves cash and positions.
+        self._drop_account_snapshot()
+        return super()._process_trade_event(stored_order, type_event, *args, **kwargs)
+
+    def _share_request_budget_with_data_source(self) -> None:
+        """One per-minute budget for the broker and its Schwab data source.
+
+        The pacer is kept per Schwab client. A data source that brought its own client
+        would otherwise get a second full budget, and the process could send up to
+        twice its setting (live: 132.7 per minute at a setting of 100).
+        """
+        data_client = getattr(getattr(self, "data_source", None), "client", None)
+        client = getattr(self, "client", None)
+        if client is None or data_client is None or data_client is client:
+            return
+        from lumibot.brokers.schwab_request_pacer import attach_pacer, pacer_for_client
+
+        attach_pacer(data_client, pacer_for_client(client, getattr(self, "_schwab_pacing_config", None)))
+
+    def _schwab_pace(self, kind: str) -> None:
+        """Spend one request from the client's shared per-minute budget.
+
+        Orders (sends, replaces, cancels, order reads) keep reserved headroom
+        and never fail here; account reads wait for budget like market data.
+        """
+        client = getattr(self, "client", None)
+        if client is None:
+            return
+        from lumibot.brokers.schwab_request_pacer import pacer_for_client
+
+        pacer = pacer_for_client(client, getattr(self, "_schwab_pacing_config", None))
+        # Count every request on this client (broker and data source) in the speed
+        # summary exactly once: one listener per (pacer, recorder), checked on the pacer
+        # itself, so a replaced client gets a listener and a shared one never gets two.
+        listeners = getattr(pacer, "listeners", None)
+        listener = self._speed_summary().request
+        if isinstance(listeners, list) and listener not in listeners:
+            listeners.append(listener)
+        pacer.acquire(kind)
 
     def _clear_schwab_rate_limit(self, endpoint_family: str) -> None:
         getattr(self, "_schwab_rate_limit_attempts", {}).pop(endpoint_family, None)
@@ -430,6 +616,8 @@ class Schwab(Broker):
         self.schwab_authorization_error = False
         self._broker_fully_ready = False # Initialize new flag
         self._connect_stream = connect_stream
+        # Per-minute Schwab request budget settings (SCHWAB_REQUESTS_PER_MINUTE etc.).
+        self._schwab_pacing_config = config
         # === End Initialize error flag ===
 
         # === Prepare Data Source ===
@@ -731,6 +919,18 @@ class Schwab(Broker):
                 #create refresh hook. This is beacuse oa2session does not perform refreshes with auth headers, only with json bodies. 
                 oauth_session.register_compliance_hook("refresh_token_request", _refresh_token_hook)
 
+            if (
+                not external_token_refresh
+                and client_secret_env
+                and token_dict_for_session.get("refresh_token")
+            ):
+                _install_schwab_unauthorized_refresh(
+                    oauth_session,
+                    token_dict_for_session,
+                    refresh_kwargs,
+                    _update_token,
+                )
+
             # Rotate the access token before expiry so the OAuth handshake never
             # lands inside a latency-sensitive broker call. Without SCHWAB_APP_SECRET
             # Schwab rejects refresh exchanges, so the thread would only spin and warn.
@@ -792,6 +992,11 @@ class Schwab(Broker):
                         raise
                     status_code = getattr(response, "status_code", None)
                     if status_code in {401, 403} and _reload_if_token_file_changed():
+                        return original_request(*args, **kwargs)
+                    # The file did not change, but the session may hold stale
+                    # token state. Re-apply the saved token once and retry once;
+                    # the external owner remains responsible for refreshing it.
+                    if status_code == 401 and _reload_external_token_file(force=True):
                         return original_request(*args, **kwargs)
                     return response
 
@@ -984,8 +1189,12 @@ class Schwab(Broker):
             raise ValueError("Invalid Schwab transaction description")
         funding_types = Schwab.CASH_FUNDING_TRANSACTION_TYPES
         journal_type = None
+        journal_external_transfer = False
         if kind == "JOURNAL":
             description = transaction.get("description")
+            normalized_description = (
+                " ".join(description.upper().split()) if isinstance(description, str) else ""
+            )
             internal_labels = {
                 "BANK SWEEP TO BROKERAGE", "BROKERAGE SWEEP FR BANK",
                 "BANK SWEEP FR BROKERAGE", "BROKERAGE SWEEP TO BANK",
@@ -994,11 +1203,49 @@ class Schwab(Broker):
                 description in internal_labels or re.fullmatch(r"TRF FDS (?:TO|FRM) TYPE [0-9]+", description)
             ):
                 journal_type = "journal"
-            elif description == "FED INC TAX WHLD IRA":
+            elif re.fullmatch(r"(?:FED|STATE|ST) INC TAX WHLD IRA", normalized_description):
                 # Withholding is part of an IRA distribution leaving the
                 # account, distinct from tax on investment income.
                 journal_type = "tax"
-        if kind not in funding_types | {"DIVIDEND_OR_INTEREST"} and journal_type is None:
+            elif normalized_description and (
+                normalized_description in {
+                    "INTERNAL TRANSFER",
+                    "INTERNAL CASH TRANSFER",
+                    "ONLINE TRANSFER",
+                    "CASH TRANSFER",
+                    "ACCOUNT TRANSFER",
+                    "CLIENT TRANSFER",
+                    "JOURNALED FUNDS",
+                    "CASH JOURNAL",
+                    "JOURNAL TRANSFER",
+                    "MONEYLINK",
+                    "MONEYLINK TRANSFER",
+                }
+                or re.fullmatch(
+                    r"(?:INTERNAL|ONLINE|CASH|ACCOUNT|CLIENT|SCHWAB(?: BANK)?|MONEYLINK)"
+                    r" (?:CASH )?(?:TRANSFER|TFR|TRF)(?: .+)?",
+                    normalized_description,
+                )
+                or re.fullmatch(
+                    r"(?:TRANSFER|TFR|TRF)(?: FUNDS| FDS)? (?:TO|FROM|FRM) (?!TYPE\b).+",
+                    normalized_description,
+                )
+                or re.fullmatch(
+                    r"JOURNAL(?:ED)? (?:FUNDS|CASH|TRANSFER|(?:TO|FROM|FRM) .+)",
+                    normalized_description,
+                )
+                or re.fullmatch(r"JRNL (?:TO|FROM|FRM) .+", normalized_description)
+                or re.fullmatch(
+                    r"(?:(?:IRA|ROTH) )?(?:CONTRIBUTION|DISTRIBUTION|ROLLOVER|CONVERSION)(?: .+)?",
+                    normalized_description,
+                )
+            ):
+                # Unambiguous account-to-account or IRA cash transfers leave or
+                # enter this brokerage account and must be excluded from trading
+                # return calculations. Security-bearing journals are still
+                # rejected below because transferItems must be pure currency.
+                journal_external_transfer = True
+        if kind not in funding_types | {"DIVIDEND_OR_INTEREST"} and journal_type is None and not journal_external_transfer:
             raise ValueError("Schwab transaction requires cash-flow classification")
         if transaction.get("status") != "VALID":
             raise ValueError("Schwab transaction status requires reconciliation")
@@ -1049,7 +1296,7 @@ class Schwab(Broker):
             currencies.add(symbol.removeprefix("CURRENCY_"))
         if len(currencies) != 1:
             raise ValueError("Schwab transaction requires currency-conversion classification")
-        external = kind in funding_types or journal_type == "tax"
+        external = kind in funding_types or journal_type == "tax" or journal_external_transfer
         event_type = journal_type or (("deposit" if amount >= 0 else "withdrawal") if external else "other_cash")
         return CashEvent(
             broker_name="schwab",
@@ -1144,6 +1391,7 @@ class Schwab(Broker):
             windows = [(start, end)]
         events = {}
         unresolved = False
+        unresolved_signatures = []
         # Request cash categories explicitly: neither trade cash nor a
         # security transfer's zero netAmount measures external cash funding.
         cash_types = self.CASH_FUNDING_TRANSACTION_TYPES | {"JOURNAL", "DIVIDEND_OR_INTEREST"}
@@ -1161,6 +1409,7 @@ class Schwab(Broker):
                 raise ValueError("Schwab cash-event response could not be completely drained")
             requests_remaining -= 1
             try:
+                self._schwab_pace("account")
                 response = self.client.get_transactions(
                     self.hash_value, start_date=window_start - dt.timedelta(seconds=1) if audit else window_start,
                     end_date=window_end,
@@ -1206,6 +1455,10 @@ class Schwab(Broker):
                     if not audit:
                         raise
                     unresolved = True
+                    if len(unresolved_signatures) < 5:
+                        sig = self._summarize_unresolved_transaction(row)
+                        if sig not in unresolved_signatures:
+                            unresolved_signatures.append(sig)
                     continue
                 if event is None or not start <= event.occurred_at <= end:
                     continue
@@ -1217,7 +1470,36 @@ class Schwab(Broker):
                 events[event.event_id] = event
                 if limit is not None and len(events) > limit:
                     raise ValueError("Schwab cash-event limit would discard funding events")
+        if audit and unresolved_signatures:
+            logger.warning(
+                "Schwab cash-event sync skipped unresolved transaction classification(s): %s",
+                "; ".join(unresolved_signatures),
+            )
         return sorted(events.values(), key=lambda event: (event.occurred_at, event.event_id)), unresolved
+
+    @staticmethod
+    def _summarize_unresolved_transaction(row):
+        """Build a PII-free signature for an unresolved Schwab transaction row."""
+        if not isinstance(row, dict):
+            return f"non_dict({type(row).__name__})"
+        kind = row.get("type") if isinstance(row.get("type"), str) else "invalid_type"
+        action = row.get("activityType") if isinstance(row.get("activityType"), str) else "none"
+        status = row.get("status") if isinstance(row.get("status"), str) else "none"
+        raw_desc = row.get("description")
+        if isinstance(raw_desc, str) and raw_desc.strip():
+            redacted = re.sub(r"[0-9]", "#", " ".join(raw_desc.split()))[:64]
+        else:
+            redacted = "<none>"
+        items = row.get("transferItems")
+        asset_types = []
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("instrument"), dict):
+                    asset_type = item["instrument"].get("assetType")
+                    if isinstance(asset_type, str) and asset_type not in asset_types:
+                        asset_types.append(asset_type)
+        assets_label = ",".join(sorted(asset_types)) or "none"
+        return f"type={kind} action={action} status={status} assets={assets_label} desc={redacted!r}"
 
     def _get_balances_at_broker(self, quote_asset: Asset, strategy) -> tuple:
         """
@@ -1253,7 +1535,7 @@ class Schwab(Broker):
 
         try:
             # Get account information using the hash_value stored during initialization
-            response = self.client.get_account(self.hash_value, fields=[self.client.Account.Fields.POSITIONS])
+            response = self._account_with_positions()
 
             if response.status_code != 200:
                 logger.error(colored(f"Error getting account information: {response.status_code}", "red"))
@@ -1355,8 +1637,10 @@ class Schwab(Broker):
             if option_parts:
                 return self._attach_raw_broker_data(
                     Asset(
-                        symbol=self._normalize_symbol_for_internal(
-                            option_parts["underlying"], asset_type=Asset.AssetType.OPTION
+                        symbol=_index_underlying_symbol(
+                            self._normalize_symbol_for_internal(
+                                option_parts["underlying"], asset_type=Asset.AssetType.OPTION
+                            )
                         ),
                         asset_type=Asset.AssetType.OPTION,
                         expiration=option_parts["expiry_date"],
@@ -1430,7 +1714,7 @@ class Schwab(Broker):
                 return [] # Return empty list
 
             # Get account details with positions
-            response = self.client.get_account(self.hash_value, fields=[self.client.Account.Fields.POSITIONS])
+            response = self._account_with_positions()
 
             if response.status_code != 200:
                 logger.error(colored(f"Error fetching positions from Schwab: {response.status_code}", "red"))
@@ -1622,6 +1906,8 @@ class Schwab(Broker):
 
             seek_start = datetime.now(timezone('UTC')) - timedelta(days=7)
 
+            self._schwab_pace("order")
+            epoch_before = getattr(self, "_order_activity_epoch", 0)
             response = self.client.get_orders_for_account(
                 self.hash_value,
                 from_entered_datetime=seek_start
@@ -1636,6 +1922,15 @@ class Schwab(Broker):
 
             self._clear_schwab_rate_limit("order_history")
             schwab_orders = response.json()
+            if not isinstance(schwab_orders, list):
+                logger.warning(
+                    colored(
+                        f"Unexpected non-list orders payload from Schwab (type={type(schwab_orders).__name__}); returning empty list.",
+                        "yellow",
+                    )
+                )
+                return []
+            self._note_orders_list_ok(epoch_before)
 
             return schwab_orders
 
@@ -1672,6 +1967,7 @@ class Schwab(Broker):
             return None
 
         try:
+            self._schwab_pace("order")
             response = self.client.get_order(
                 identifier,
                 self.hash_value,
@@ -1861,13 +2157,17 @@ class Schwab(Broker):
         return Order.OrderStatus.UNKNOWN
 
     @staticmethod
-    def _schwab_execution_summary(schwab_order: dict, leg_id=None):
+    def _schwab_execution_summary(schwab_order: dict, leg_id=None, with_price_source=False):
         """Return cumulative executed quantity and VWAP from a Schwab snapshot.
 
         Schwab order-history responses describe executions as cumulative activity.
         LumiBot callbacks require the newly observed delta, so parsing keeps the
         cumulative broker value on the observed Order and the reducer calculates
         the delta against a per-order high-water mark.
+
+        With ``with_price_source`` a third value says whether the average came
+        from Schwab (execution rows or ``averagePrice``) rather than the order's
+        limit ``price`` fallback.
         """
         execution_rows = []
         for activity in schwab_order.get("orderActivityCollection") or schwab_order.get("activityCollection") or []:
@@ -1894,17 +2194,20 @@ class Schwab(Broker):
         if execution_rows:
             cumulative = sum(quantity for quantity, _ in execution_rows)
             average_price = sum(quantity * price for quantity, price in execution_rows) / cumulative
-            return cumulative, average_price
+            return (cumulative, average_price, True) if with_price_source else (cumulative, average_price)
 
         try:
             cumulative = float(schwab_order.get("filledQuantity") or 0)
         except (TypeError, ValueError):
             cumulative = 0.0
-        average_price = schwab_order.get("averagePrice") or schwab_order.get("price")
+        reported_average = schwab_order.get("averagePrice")
+        average_price = reported_average or schwab_order.get("price")
         try:
             average_price = float(average_price) if average_price is not None else None
         except (TypeError, ValueError):
             average_price = None
+        if with_price_source:
+            return cumulative, average_price, bool(reported_average)
         return cumulative, average_price
 
     def _schwab_instruction_to_side(self, instruction):
@@ -2063,17 +2366,32 @@ class Schwab(Broker):
                     }.get(schwab_order.get("duration"), str(schwab_order.get("duration") or "day").lower()),
                 )
 
-                cumulative_filled, average_fill_price = self._schwab_execution_summary(
+                cumulative_filled, average_fill_price, price_reported = self._schwab_execution_summary(
                     schwab_order,
                     leg_id=schwab_leg.get("legId", leg_index + 1),
+                    with_price_source=True,
                 )
                 order._schwab_cumulative_filled_quantity = cumulative_filled
                 order._schwab_average_fill_price = average_fill_price
+                order._schwab_average_fill_price_reported = price_reported
+                order.filled_quantity = cumulative_filled
                 if average_fill_price is not None:
                     order.avg_fill_price = average_fill_price
 
+                # Schwab keeps a partly executed order WORKING (or another open
+                # status) and reports the executions beside it; it has no
+                # separate partial status in normal responses. An open order with
+                # some, but not all, of its quantity executed is partially
+                # filled. A full quantity still waits for Schwab's FILLED.
+                leg_status = status
+                if (
+                    Order.is_equivalent_status(status, Order.OrderStatus.NEW)
+                    and 0 < cumulative_filled < quantity
+                ):
+                    leg_status = Order.OrderStatus.PARTIALLY_FILLED
+
                 # Set the status and timestamps
-                order.status = status
+                order.status = leg_status
                 order.broker_create_date = entered_time
                 order.created_at = order.broker_create_date
                 order.broker_update_date = close_time if close_time else entered_time
@@ -2115,20 +2433,160 @@ class Schwab(Broker):
         # Both ordinary account-number and hash-only configurations are supported.
         return getattr(self, "account_number", None) or getattr(self, "hash_value", None)
 
+    # Schwab stamps good order-list and account reads (see Broker.idle_read_skip_age).
+    STAMPS_GOOD_READS = True
+    # A broker entry time may differ a little from this machine's clock.
+    reattach_clock_skew_seconds = 5.0
+
     def _orders_for_strategy_sync(self, orders, strategy):
         # The Schwab endpoint returns the whole account and parsing assigns the
         # requested display name to each row. Only known native identities (or
         # their nested broker-created children) belong in local execution state.
-        owned, unmanaged = [], []
+        owned, unmanaged, untracked = [], [], []
         for parent in orders:
             tracked_parent = self.get_tracked_order(parent.identifier, use_placeholders=True)
             if tracked_parent is None:
-                if parent.is_active():
-                    unmanaged.append(str(parent.identifier))
+                untracked.append(parent)
                 continue
             owned.append(parent)
+        for parent in self._reattach_unresolved_submits(untracked):
+            owned.append(parent)
+        unmanaged = [str(parent.identifier) for parent in untracked
+                     if parent.is_active() and not getattr(parent, "_reattached", False)]
         self._warn_unmanaged_open_orders(unmanaged)
         return owned
+
+    def _reattach_unresolved_submits(self, untracked):
+        """Re-attach a submit that got no Schwab order id but reached Schwab.
+
+        A timeout, server error or missing id leaves the local order without its
+        Schwab id while the order may be live: no cancel, no callbacks, and a retry
+        could double the position. An untracked Schwab order that matches the sent
+        order exactly (see _is_reattach_candidate: same fields, working or filled,
+        entered while the submit call ran) is re-attached to the local order, which
+        then follows Schwab as usual. The 300 s watch only keeps reads going.
+        Two or more candidates are never guessed: LumiBot warns loudly once, keeps
+        reading every pass and sends nothing.
+        """
+        pending = self.__dict__.get("_unresolved_submits") or []
+        if not pending:
+            return []
+        now = time.monotonic()
+        pending[:] = [item for item in pending if item["until"] > now]
+        attached = []
+        taken = set()
+        for item in list(pending):
+            local = item["order"]
+            # Wait until the submit error has been processed, so it cannot undo this.
+            if local.is_active() or getattr(local, "status", None) != Order.OrderStatus.ERROR:
+                continue
+            candidates = [
+                parent for parent in untracked
+                if str(parent.identifier) not in taken and self._is_reattach_candidate(local, parent, item)
+            ]
+            if not candidates:
+                continue
+            if len(candidates) > 1:
+                if not item["warned"]:
+                    item["warned"] = True
+                    logger.error(colored(
+                        f"A {local.side} {local.quantity} {local.asset.symbol} order whose submit got no Schwab "
+                        f"order id could not be matched to one Schwab order: {len(candidates)} Schwab orders "
+                        f"match ({', '.join(str(c.identifier) for c in candidates)}). LumiBot will not guess and "
+                        "will not resend it; it keeps reading the order list. Check the account and cancel any "
+                        "order that should not be there.", "red"))
+                continue
+            broker_order = candidates[0]
+            # The match must be unique both ways: if another pending lost submit also
+            # matches this Schwab order, we cannot tell which one created it.
+            rivals = [
+                other for other in pending
+                if other is not item
+                and not other["order"].is_active()
+                and getattr(other["order"], "status", None) == Order.OrderStatus.ERROR
+                and self._is_reattach_candidate(other["order"], broker_order, other)
+            ]
+            if rivals:
+                if not item["warned"]:
+                    item["warned"] = True
+                    logger.error(colored(
+                        f"Schwab order {broker_order.identifier} matches {len(rivals) + 1} local orders whose "
+                        f"submits got no Schwab order id ({local.side} {local.quantity} {local.asset.symbol}). "
+                        "LumiBot will not guess which one it belongs to and will not resend; it keeps reading "
+                        "the order list. Check the account and cancel any order that should not be there.",
+                        "red"))
+                continue
+            taken.add(str(broker_order.identifier))
+            with self._lock:
+                self._error_orders.remove(local.identifier, key="identifier")
+                previous_identifier = local.identifier
+                local.identifier = broker_order.identifier
+                local._local_order_ownership = True
+                local.status = Order.OrderStatus.SUBMITTED
+                self._unprocessed_orders.append(local)
+            broker_order._reattached = True
+            pending.remove(item)
+            logger.warning(colored(
+                f"Re-attached Schwab order {broker_order.identifier} ({local.side} {local.quantity} "
+                f"{local.asset.symbol}) to the local order {previous_identifier} whose submit got no order "
+                "id. It is tracked again: fills, cancels and callbacks work.", "yellow"))
+            self._safe_stream_dispatch(self.NEW_ORDER, order=local)
+            attached.append(broker_order)
+        if not pending:
+            self._unresolved_submit_until = 0.0
+        return attached
+
+    def _is_reattach_candidate(self, local, broker_order, item) -> bool:
+        """The same order the lost submit sent, entered while that submit call ran.
+
+        Only a Schwab order that is working or filled, of the same asset, side,
+        quantity, order type, limit price, stop price and time in force, whose entry
+        time lies between 5 s before the submit call started and 5 s after it returned
+        or failed. An order with no entry time never matches: a person's or another
+        bot's identical order placed later must never be bound and then canceled.
+        """
+        from decimal import Decimal
+
+        def same_number(a, b):
+            if a is None or b is None:
+                return a is None and b is None
+            return Decimal(str(a)) == Decimal(str(b))
+
+        try:
+            if getattr(broker_order, "child_orders", None) or getattr(local, "child_orders", None):
+                return False
+            if not (broker_order.is_active() or broker_order.is_filled()):
+                return False
+            if broker_order.asset != local.asset:
+                return False
+            if str(broker_order.side).lower() != str(local.side).lower():
+                return False
+            if not same_number(broker_order.quantity, local.quantity):
+                return False
+            # A single-leg smart limit is sent to Schwab as a plain LIMIT
+            # (Strategy.submit_order restores the local type afterwards).
+            sent_type = str(local.order_type).lower()
+            if sent_type == str(Order.OrderType.SMART_LIMIT).lower():
+                sent_type = str(Order.OrderType.LIMIT).lower()
+            if str(broker_order.order_type).lower() != sent_type:
+                return False
+            if not same_number(broker_order.limit_price, local.limit_price):
+                return False
+            if not same_number(broker_order.stop_price, local.stop_price):
+                return False
+            sent_duration = self._schwab_time_in_force_for_order(local) or "day"
+            if str(broker_order.time_in_force or "day").lower() != str(sent_duration).lower():
+                return False
+            entered = getattr(broker_order, "broker_create_date", None)
+            started, returned = item.get("submitted_at"), item.get("returned_at")
+            if entered is None or started is None or returned is None:
+                return False
+            if entered.tzinfo is None:
+                return False
+            skew = float(self.reattach_clock_skew_seconds)
+            return (entered - started).total_seconds() >= -skew and (entered - returned).total_seconds() <= skew
+        except Exception:
+            return False
 
     def _warn_unmanaged_open_orders(self, identifiers):
         """Name, once, open account orders this strategy will not manage."""
@@ -2184,6 +2642,16 @@ class Schwab(Broker):
             if parent is not None:
                 for child in self._iter_order_tree(children):
                     self._reduce_schwab_order_snapshot(child)
+            # Freshness label: this tracked order's state was just read from Schwab.
+            try:
+                tracked = self.get_tracked_order(observed_order.identifier, use_placeholders=True)
+            except Exception:
+                tracked = None
+            if tracked is not None:
+                import datetime as dt
+
+                tracked.status_source = "stream" if "stream" in str(source) else "rest"
+                tracked.status_checked_at = dt.datetime.now(dt.timezone.utc)
 
     def _apply_direct_order_observation(self, order_lumi, matched_order):
         # Setting terminal status first makes the reducer skip the callback and
@@ -2259,13 +2727,45 @@ class Schwab(Broker):
 
         if Order.is_equivalent_status(observed_status, self.NEW_ORDER):
             # Never regress a local/broker cancel-pending order back to NEW when
-            # an older snapshot arrives out of order.
-            if not Order.is_equivalent_status(stored_order.status, Order.OrderStatus.CANCELLING):
+            # a single older snapshot arrives out of order. However, if Schwab
+            # repeatedly reports WORKING across polls or past the staleness window
+            # with no PENDING_CANCEL/CANCELED progress, revert local status so
+            # strategies can detect the live unfilled order and retry canceling it.
+            # An order with recorded fills stays partially filled: a list read
+            # taken before the fill can arrive late, and fills never un-happen.
+            has_fills = bool(stored_order.transactions) or float(
+                self._schwab_observed_fill_quantities.get(identifier, 0.0) or 0
+            ) > 0
+            if Order.is_equivalent_status(stored_order.status, Order.OrderStatus.CANCELLING):
+                now_mono = time.monotonic()
+                since = getattr(stored_order, "_schwab_cancelling_since", None)
+                if since is None:
+                    since = now_mono
+                    stored_order._schwab_cancelling_since = since
+                working_polls = int(getattr(stored_order, "_schwab_cancelling_working_polls", 0) or 0) + 1
+                stored_order._schwab_cancelling_working_polls = working_polls
+                elapsed = max(0.0, now_mono - since)
+                if (
+                    working_polls >= self._SCHWAB_CANCELLING_STALE_POLLS
+                    or elapsed >= self._SCHWAB_CANCELLING_STALE_SECONDS
+                ):
+                    reverted_status = Order.OrderStatus.PARTIALLY_FILLED if has_fills else Order.OrderStatus.NEW
+                    logger.warning(
+                        "[SchwabLifecycle] event=order.cancelling.stale_reverted "
+                        f"order_ref={self._schwab_order_ref(identifier)} working_polls={working_polls} "
+                        f"elapsed_s={elapsed:.1f} reverted_status={reverted_status}"
+                    )
+                    stored_order.status = reverted_status
+                    stored_order._schwab_cancelling_working_polls = 0
+                    stored_order._schwab_cancelling_since = None
+            elif not has_fills:
                 stored_order.status = Order.OrderStatus.NEW
             return
 
         if Order.is_equivalent_status(observed_status, Order.OrderStatus.CANCELLING):
             stored_order.status = Order.OrderStatus.CANCELLING
+            stored_order._schwab_cancelling_working_polls = 0
+            stored_order._schwab_cancelling_since = time.monotonic()
             return
 
         terminal_after_fill = any(Order.is_equivalent_status(observed_status, status) for status in (
@@ -2287,26 +2787,106 @@ class Schwab(Broker):
                 recorded_filled,
             )
             if cumulative_filled <= prior_filled and not terminal_after_fill:
-                if (was_terminal and Order.is_equivalent_status(observed_status, self.FILLED_ORDER)
-                        and recorded_filled == float(stored_order.quantity)):
-                    # The fill was already delivered before a local ERROR
-                    # moved this object to the error bucket. Restore confirmed
-                    # terminal state without a zero-quantity/fabricated fill.
+                if (not stored_order.is_filled()
+                        and Order.is_equivalent_status(observed_status, self.FILLED_ORDER)
+                        and float(stored_order.quantity or 0) > 0
+                        and recorded_filled >= float(stored_order.quantity)):
+                    # All quantity was already recorded on stored_order.transactions
+                    # (e.g., Schwab reported PARTIALLY_FILLED with filledQuantity == quantity
+                    # before reporting FILLED, or a racing local ERROR/CANCELLING left this
+                    # object out of _filled_orders). Restore confirmed terminal FILLED state
+                    # without fabricating a duplicate transaction, and dispatch on_filled_order
+                    # once if it has not been delivered yet.
+                    fill_terminal_key = (identifier, self.FILLED_ORDER)
+                    already_emitted_fill = fill_terminal_key in self._schwab_terminal_observations
+                    self._schwab_terminal_observations.add(fill_terminal_key)
+                    cumulative_average = (
+                        getattr(observed_order, "_schwab_average_fill_price", None)
+                        or getattr(observed_order, "avg_fill_price", None)
+                    )
+                    price_reported = cumulative_average is not None and getattr(
+                        observed_order, "_schwab_average_fill_price_reported", True
+                    )
                     with self._lock:
                         self._error_orders.remove(identifier, key="identifier")
                         self._canceled_orders.remove(identifier, key="identifier")
                         self._partially_filled_orders.remove(identifier, key="identifier")
-                        stored_order.status = self.FILLED_ORDER
+                        self._new_orders.remove(identifier, key="identifier")
+                        self._unprocessed_orders.remove(identifier, key="identifier")
+                        stored_order.status = Order.OrderStatus.FILLED
                         stored_order.set_filled()
+                        stored_order.filled_quantity = recorded_filled
+                        if price_reported:
+                            stored_order.avg_fill_price = cumulative_average
                         if stored_order not in self._filled_orders:
                             self._filled_orders.append(stored_order)
+                    if not already_emitted_fill:
+                        fill_price = (
+                            stored_order.get_fill_price()
+                            or cumulative_average
+                            or getattr(observed_order, "limit_price", None)
+                            or 0.0
+                        )
+                        multiplier = getattr(getattr(stored_order, "asset", None), "multiplier", 1) or 1
+                        if stored_order.order_class == Order.OrderClass.MULTILEG:
+                            position = None
+                        else:
+                            position = self._position_for_order(stored_order)
+                            if position is None:
+                                position = stored_order.to_position(recorded_filled)
+                        if position or stored_order.order_class == Order.OrderClass.MULTILEG:
+                            self._on_filled_order(
+                                position,
+                                stored_order,
+                                float(fill_price),
+                                float(recorded_filled),
+                                multiplier,
+                            )
+                        self._log_schwab_lifecycle_event(
+                            "order.lifecycle.callback",
+                            stored_order,
+                            callback=self.FILLED_ORDER,
+                            event_quantity=0.0,
+                            cumulative_quantity=recorded_filled,
+                            broker_filled_quantity=getattr(stored_order, "_broker_reported_filled_quantity", None),
+                            source=getattr(stored_order, "_observation_source", "rest_order_read"),
+                            broker_status=observed_status,
+                            local_status=stored_order.status,
+                        )
                 return
             fill_delta = cumulative_filled - prior_filled
-            price = (
+            cumulative_average = (
                 getattr(observed_order, "_schwab_average_fill_price", None)
                 or getattr(observed_order, "avg_fill_price", None)
-                or getattr(observed_order, "limit_price", None)
             )
+            price = cumulative_average or getattr(observed_order, "limit_price", None)
+            # A snapshot with no executions and no averagePrice carries the limit
+            # price as its "average". That is not a fill price.
+            price_reported = cumulative_average is not None and getattr(
+                observed_order, "_schwab_average_fill_price_reported", True
+            )
+            if (fill_delta > 0 and not price_reported and not terminal_after_fill
+                    and not Order.is_equivalent_status(observed_status, self.FILLED_ORDER)):
+                # Open partial: wait for a snapshot that carries a real price.
+                # (FILLED and terminal snapshots keep the earlier limit fallback.)
+                price = None
+            if price_reported and fill_delta > 0 and prior_filled > 0 and recorded_filled == prior_filled:
+                # Schwab's average covers every execution so far. The callback
+                # and the transaction ledger need the price of the new quantity
+                # alone, or a second partial fill is booked at the running average.
+                from decimal import Decimal, InvalidOperation  # local: keep import-time light
+
+                try:
+                    prior_value = sum(
+                        Decimal(str(item.quantity)) * Decimal(str(item.price)) for item in stored_order.transactions
+                    )
+                    delta_price = (
+                        Decimal(str(cumulative_filled)) * Decimal(str(cumulative_average)) - prior_value
+                    ) / Decimal(str(fill_delta))
+                    if delta_price.is_finite() and delta_price > 0:
+                        price = float(delta_price)
+                except (InvalidOperation, TypeError, ValueError):
+                    pass
             if price is None and fill_delta > 0:
                 logger.warning(
                     "[SchwabLifecycle] event=order.lifecycle.deferred "
@@ -2322,6 +2902,8 @@ class Schwab(Broker):
                         or (terminal_after_fill and cumulative_filled == float(stored_order.quantity)))
                     else self.PARTIALLY_FILLED_ORDER
                 )
+                if event == self.FILLED_ORDER:
+                    self._schwab_terminal_observations.add((identifier, self.FILLED_ORDER))
                 # One atomic native bucket move; no I/O or Strategy execution.
                 with self._lock:
                     if was_terminal:
@@ -2339,6 +2921,11 @@ class Schwab(Broker):
                         filled_quantity=fill_delta,
                         multiplier=getattr(getattr(stored_order, "asset", None), "multiplier", 1) or 1,
                     )
+                    # Keep the strategy-visible running totals current while the
+                    # order is still open, as other live brokers do.
+                    stored_order.filled_quantity = cumulative_filled
+                    if price_reported:
+                        stored_order.avg_fill_price = cumulative_average
                     self._log_schwab_lifecycle_event(
                         "order.lifecycle.callback",
                         stored_order,
@@ -2395,11 +2982,16 @@ class Schwab(Broker):
                 message = f"Schwab order became terminal: {raw_status}"
                 if isinstance(description, str) and description.strip():
                     message += f" ({description.strip()})"
-                self._process_trade_event(
-                    stored_order,
-                    self.ERROR_ORDER,
-                    error=LumibotBrokerAPIError(message),
-                )
+                with self._lock:
+                    self._process_trade_event(
+                        stored_order,
+                        self.ERROR_ORDER,
+                        error=LumibotBrokerAPIError(message),
+                    )
+                    if Order.is_equivalent_status(observed_status, Order.OrderStatus.EXPIRED):
+                        # Expiry uses the same terminal bucket/event as errors;
+                        # retain terminal EXPIRED status instead of overwriting to ERROR.
+                        stored_order.status = Order.OrderStatus.EXPIRED
                 self._log_schwab_lifecycle_event(
                     "order.lifecycle.callback",
                     stored_order,
@@ -2449,6 +3041,7 @@ class Schwab(Broker):
                 else:
                     # This case might happen if SchwabData was passed in already configured
                     logger.debug("[Schwab] Client seems already set on the SchwabData instance.")
+                self._share_request_budget_with_data_source()
             else:
                 # This case indicates a problem earlier in initialization
                 logger.error(colored("[Schwab] Cannot assign client to SchwabData source because broker client is missing.", "red"))
@@ -2492,6 +3085,10 @@ class Schwab(Broker):
             pass
         message_type = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(message_type))[:64] or "unknown"
         logger.info(f"[SchwabLifecycle] account_activity_received type={message_type}")
+        # Any account activity (ours or an order placed elsewhere) ends an idle read skip
+        # and the reuse of the last account read.
+        self._note_order_activity()
+        self._drop_account_snapshot()
         wakeup = getattr(self, "_schwab_activity_wakeup", None)
         if wakeup is not None:
             wakeup.set()
@@ -2534,13 +3131,68 @@ class Schwab(Broker):
             except Exception:
                 logger.error(_format_exc())
 
+    # Schwab's streamer allows one connection per login at a time. When a second
+    # process (another bot, an app, a notebook) logs in with the same login, the
+    # streamer answers code 12 (CLOSE_CONNECTION) to one of them, or keeps closing
+    # the older session. Fighting for it only bumps both sides every few seconds.
+    SCHWAB_STREAM_CONNECTION_LIMIT_CODE = 12
+    # Sessions that end this soon after login count as "taken by another login".
+    SCHWAB_STREAM_SHORT_SESSION_SECONDS = 60.0
+    # After this many short sessions in a row, stop fighting and poll instead.
+    SCHWAB_STREAM_SHORT_SESSIONS_BEFORE_POLLING = 3
+    # While polling, try the stream again this rarely (the other login may be gone).
+    SCHWAB_STREAM_RETRY_WHILE_POLLING_SECONDS = 600.0
+
+    @staticmethod
+    def _schwab_stream_error_code(exc) -> int | None:
+        """Return the streamer response code carried by a schwab-py stream error, if any.
+
+        schwab-py raises ``UnexpectedResponseCode`` (login refused) and
+        ``UnexpectedResponse`` (a response arrived mid-stream) with the raw message
+        on ``exc.response``: ``{"response": [{"content": {"code": 12, "msg": ...}}]}``.
+        """
+        response = getattr(exc, "response", None)
+        try:
+            code = response["response"][0]["content"]["code"]
+            return int(code)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _schwab_order_poll_seconds() -> float:
+        """Order-status poll interval used while the order stream is unavailable (minimum 1 s)."""
+        raw = os.environ.get("SCHWAB_ORDER_POLL_SECONDS", "").strip()
+        try:
+            value = float(raw) if raw else 2.0
+        except ValueError:
+            value = 2.0
+        return max(1.0, value)
+
+    async def _poll_orders_while_stream_unavailable(self, seconds: float) -> None:
+        """Wake exact-order reconciliation on a fixed cadence for ``seconds``.
+
+        Each wake re-reads only this broker's locally active orders, so the request
+        rate is bounded by (active orders / poll interval) and is zero when idle.
+        """
+        import asyncio
+
+        interval = self._schwab_order_poll_seconds()
+        waited = 0.0
+        while waited < seconds and not self._schwab_activity_stop.is_set():
+            self._schwab_activity_wakeup.set()
+            await asyncio.sleep(interval)
+            waited += interval
+
     async def _run_schwab_account_activity_async(self) -> None:
         import asyncio
 
         backoff_seconds = 1.0
+        short_sessions = 0
+        polling_announced = False
         self._record_order_feed(False)
         while not self._schwab_activity_stop.is_set():
             stream_client = self.stream_client
+            connected_at = None
             try:
                 await self._configure_schwab_account_activity_stream(stream_client)
                 self._record_order_feed(True)
@@ -2550,18 +3202,49 @@ class Schwab(Broker):
                     await stream_client.handle_message()
                     # Login success alone does not mean the stream recovered.
                     # Keep backoff across rapid login/disconnect cycles.
-                    if time.monotonic() - connected_at >= 60.0:
+                    if time.monotonic() - connected_at >= self.SCHWAB_STREAM_SHORT_SESSION_SECONDS:
                         backoff_seconds = 1.0
+                        short_sessions = 0
+                        if polling_announced:
+                            logger.info("[SchwabLifecycle] account_activity_stream_recovered; order polling stopped")
+                            polling_announced = False
             except Exception as exc:
                 self._record_order_feed(False)
                 if self._schwab_activity_stop.is_set():
                     return
-                logger.warning(
-                    f"[SchwabLifecycle] account_activity_stream_disconnected retry_seconds={backoff_seconds:g} "
-                    f"error_type={type(exc).__name__}"
-                )
-                await asyncio.sleep(backoff_seconds)
-                backoff_seconds = min(backoff_seconds * 2, 30.0)
+                lasted = None if connected_at is None else time.monotonic() - connected_at
+                if lasted is None or lasted < self.SCHWAB_STREAM_SHORT_SESSION_SECONDS:
+                    short_sessions += 1
+                else:
+                    short_sessions = 0
+                limit_code = self._schwab_stream_error_code(exc) == self.SCHWAB_STREAM_CONNECTION_LIMIT_CODE
+                if limit_code or short_sessions >= self.SCHWAB_STREAM_SHORT_SESSIONS_BEFORE_POLLING:
+                    # Another login holds the one Schwab stream. Do not loop: check
+                    # order status at a bounded rate, keep trading, retry rarely.
+                    retry_seconds = self.SCHWAB_STREAM_RETRY_WHILE_POLLING_SECONDS
+                    if not polling_announced:
+                        logger.warning(
+                            "[SchwabLifecycle] account_activity_stream_shared_login "
+                            f"reason={'code_12' if limit_code else 'repeated_short_sessions'} "
+                            f"poll_seconds={self._schwab_order_poll_seconds():g} retry_stream_seconds={retry_seconds:g} "
+                            "Schwab allows one order stream per login and another program using this login has it. "
+                            "Trading continues; order updates are checked by polling, so fills may be seen a little later."
+                        )
+                        polling_announced = True
+                    else:
+                        logger.debug("[SchwabLifecycle] account_activity_stream_still_shared; polling continues")
+                    await self._poll_orders_while_stream_unavailable(retry_seconds)
+                    backoff_seconds = 1.0
+                    short_sessions = 0
+                else:
+                    logger.warning(
+                        f"[SchwabLifecycle] account_activity_stream_disconnected retry_seconds={backoff_seconds:g} "
+                        f"error_type={type(exc).__name__}"
+                    )
+                    await asyncio.sleep(backoff_seconds)
+                    backoff_seconds = min(backoff_seconds * 2, 30.0)
+                if self._schwab_activity_stop.is_set():
+                    return
                 try:
                     self.stream_client = _get_stream_client_class()(self.client, account_id=self.account_number)
                 except Exception:
@@ -2700,6 +3383,12 @@ class Schwab(Broker):
         Order
             Updated order with broker identifier filled in, or None if submission failed.
         """
+        # An order changes cash and positions: the next account read must be fresh.
+        self._drop_account_snapshot()
+        # Until place_order is called nothing reached Schwab: a refusal here is clean.
+        # After it, only a 4xx answer proves Schwab did not take the order; a timeout,
+        # 5xx or missing order id leaves the submit unresolved (see Broker.submit_order).
+        order._submit_cleanly_refused = True
         # Add check for authorization error first
         if self.schwab_authorization_error:
             logger.error(colored(f"Schwab authorization failed previously. Cannot submit order {order}.", "red"))
@@ -2745,7 +3434,7 @@ class Schwab(Broker):
 
             order_spec = self._build_order_spec_from_builder(
                 order_builder,
-                order.time_in_force,
+                self._schwab_time_in_force_for_order(order),
                 apply_defaults=order.order_class is not Order.OrderClass.OCO,
                 session=self._schwab_session_for_order(order),
             )
@@ -2755,11 +3444,33 @@ class Schwab(Broker):
             # Log the final order request - reduce verbosity
             logger.info(colored(f"Sending order to Schwab: {order.asset.symbol, order.quantity} @ {order.limit_price or 'market'}", "cyan"))
 
+            # Honor a Schwab Retry-After from an earlier 429. The order is not
+            # sent, and it is not dropped: it errors visibly with the reason so
+            # the strategy can decide when to try again.
+            if not self._schwab_request_allowed("order_submit"):
+                remaining = self._schwab_rate_limit_remaining("order_submit")
+                error_msg = (
+                    "Error submitting order: Schwab rate limit (HTTP 429) still in effect; "
+                    f"nothing was sent. Retry after {remaining:.1f} seconds."
+                )
+                logger.error(colored(error_msg, "red"))
+                self._safe_stream_dispatch(self.ERROR_ORDER, order=order, error_msg=error_msg)
+                return None
+
             # Submit the order to Schwab
+            self._schwab_pace("order")
+            order._submit_cleanly_refused = False
             response = self.client.place_order(self.hash_value, order_spec)
+            if 400 <= int(getattr(response, "status_code", 0) or 0) < 500:
+                order._submit_cleanly_refused = True
 
             # Log the response - reduce verbosity
             logger.info(colored(f"Schwab order response status: {response.status_code}", "cyan"))
+
+            if response.status_code == 429:
+                self._record_schwab_rate_limit(response, "order_submit")
+            elif response.status_code < 400:
+                self._clear_schwab_rate_limit("order_submit")
 
             # If we get an error response, extract details and return
             if response.status_code >= 400:
@@ -2767,8 +3478,9 @@ class Schwab(Broker):
                 if hasattr(response, 'text') and response.text:
                     try:
                         error_data = _json_module().loads(response.text)
-                        if 'message' in error_data:
-                            error_msg += f" - {error_data['message']}"
+                        reason = _schwab_error_reason(error_data)
+                        if reason:
+                            error_msg += f" - {reason}"
                     except:
                         error_msg += f" - {response.text}"
 
@@ -2807,7 +3519,16 @@ class Schwab(Broker):
                 logger.error(colored(f"Error extracting order ID: {e}", "red"))
 
             if not order_id:
-                logger.error(colored("Failed to get order ID from response", "red"))
+                error_msg = (
+                    f"Schwab accepted the order (HTTP {response.status_code}) but returned no order id. "
+                    "It may be live at Schwab; LumiBot keeps reading the order list to re-attach it."
+                )
+                logger.error(colored(error_msg, "red"))
+                # Same state as a submit that timed out after reaching Schwab: the
+                # local order is closed with an error, and the order-list reads
+                # started by the base submit_order re-attach the one Schwab order
+                # that matches it exactly. Left open, it could never be matched.
+                self._safe_stream_dispatch(self.ERROR_ORDER, order=order, error_msg=error_msg)
                 return None
 
             # Update the order with the identifier
@@ -3104,7 +3825,11 @@ class Schwab(Broker):
 
             # Construct the option symbol in Schwab format
             # Get option data from the order's asset
-            underlying_symbol = self._normalize_symbol_for_broker(order.asset.symbol, asset_type=order.asset.asset_type)
+            from lumibot.tools.index_option_roots import index_option_root
+
+            underlying_symbol = self._normalize_symbol_for_broker(
+                index_option_root(order.asset.symbol, order.asset.expiration), asset_type=order.asset.asset_type
+            )
             expiration_date = order.asset.expiration
             strike_price = order.asset.strike
             option_type = 'C' if order.asset.right == 'CALL' else 'P'
@@ -3258,6 +3983,26 @@ class Schwab(Broker):
 
         return Session.NORMAL
 
+    @staticmethod
+    def _schwab_time_in_force_for_order(order):
+        """Time in force to send to Schwab for this order.
+
+        Schwab refuses good-till-canceled short sales on hard-to-borrow stocks
+        ("Good until canceled short sale orders are not accepted for hard to
+        borrow securities"), while its own trading screens default to DAY. A
+        stock short sale whose strategy never chose a time in force therefore
+        goes out as DAY. An explicit choice, including 'gtc', is always kept.
+        """
+        tif = getattr(order, "time_in_force", None)
+        if not getattr(order, "time_in_force_defaulted", False):
+            return tif
+        asset = getattr(order, "asset", None)
+        if getattr(asset, "asset_type", None) != Asset.AssetType.STOCK:
+            return tif
+        if getattr(order, "side", None) in (Order.OrderSide.SELL_SHORT, Order.OrderSide.SELL_TO_OPEN):
+            return "day"
+        return tif
+
     def _build_order_spec_from_builder(self, order_builder, time_in_force=None, apply_defaults=True, session=None):
         """Apply Schwab defaults and return the final API order spec."""
         if not order_builder:
@@ -3341,7 +4086,7 @@ class Schwab(Broker):
             )
             return self._build_order_spec_from_builder(
                 order_builder,
-                order.time_in_force,
+                self._schwab_time_in_force_for_order(order),
                 session=self._schwab_session_for_order(order),
             )
         finally:
@@ -3540,6 +4285,7 @@ class Schwab(Broker):
                 return
 
             # Replace the order
+            self._schwab_pace("order")
             response = self.client.replace_order(self.hash_value, order.identifier, new_order_spec)
 
             # Extract new order ID from response (the replaced order will have a new ID)
@@ -3644,6 +4390,9 @@ class Schwab(Broker):
         -------
         None
         """
+        self._fresh_read_before_order_action(getattr(order, "strategy", None))
+        self._note_order_activity()
+        self._drop_account_snapshot()
         if not order.identifier:
             logger.error(
                 "[SchwabCancelTelemetry] missing_identifier "
@@ -3687,6 +4436,7 @@ class Schwab(Broker):
         try:
             # schwab-py expects (order_id, account_hash) and issues
             # DELETE /trader/v1/accounts/{account_hash}/orders/{order_id}.
+            self._schwab_pace("order")
             response = self.client.cancel_order(order.identifier, self.hash_value)
         except Exception as exc:
             error_msg = f"Error canceling Schwab order {order.identifier}: {exc}"
@@ -3729,7 +4479,12 @@ class Schwab(Broker):
                 observed = self._parse_broker_order(raw_order, order.strategy) if raw_order else None
                 if observed is not None and any(
                     Order.is_equivalent_status(observed.status, status)
-                    for status in (self.FILLED_ORDER, self.CANCELED_ORDER)
+                    for status in (
+                        self.FILLED_ORDER,
+                        self.CANCELED_ORDER,
+                        self.ERROR_ORDER,
+                        Order.OrderStatus.EXPIRED,
+                    )
                 ):
                     self._process_schwab_order_snapshot(observed)
                     return
@@ -3748,13 +4503,22 @@ class Schwab(Broker):
         # A successful DELETE means Schwab accepted the request, not that the
         # order is terminal.  Preserve cancel-pending state and let a later
         # broker snapshot/stream observation emit CANCELED_ORDER or FILLED_ORDER.
-        if (
-            not order.is_filled()
-            and not order.is_canceled()
-            and not Order.is_equivalent_status(order.status, self.ERROR_ORDER)
-            and not Order.is_equivalent_status(order.status, Order.OrderStatus.EXPIRED)
-        ):
-            order.status = Order.OrderStatus.CANCELLING
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if (
+                not order.is_filled()
+                and not order.is_canceled()
+                and not Order.is_equivalent_status(order.status, self.ERROR_ORDER)
+                and not Order.is_equivalent_status(order.status, Order.OrderStatus.EXPIRED)
+            ):
+                order.status = Order.OrderStatus.CANCELLING
+                order._schwab_cancelling_since = time.monotonic()
+                order._schwab_cancelling_working_polls = 0
+        finally:
+            if lock is not None:
+                lock.release()
         return None
 
     def _log_cancel_direct_read(self, order_id: str, context: str) -> None:
@@ -3767,6 +4531,7 @@ class Schwab(Broker):
             return
 
         try:
+            self._schwab_pace("order")
             response = self.client.get_order(order_id, self.hash_value)
         except Exception as exc:
             logger.warning(

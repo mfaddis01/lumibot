@@ -1,4 +1,5 @@
 import copy
+import gzip
 import html
 import json
 import os
@@ -16,6 +17,8 @@ from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
 import requests
+
+from .company_records import PREDECESSOR_CIK, SHARE_CLASS_UNITS
 
 SEC_DATA_BASE_URL = "https://data.sec.gov"
 SEC_ARCHIVES_BASE_URL = "https://www.sec.gov/Archives/edgar/data/"
@@ -110,13 +113,26 @@ _METRIC_TAGS = {
     "capex": ["PaymentsToAcquirePropertyPlantAndEquipment"],
     "assets_current": ["AssetsCurrent"],
     "liabilities_current": ["LiabilitiesCurrent"],
-    "equity": ["StockholdersEquity"],
-    "debt_total": ["LongTermDebt"],
-    "debt_noncurrent": ["LongTermDebtNoncurrent"],
-    "debt_current": ["LongTermDebtCurrent", "DebtCurrent"],
+    # Companies with a noncontrolling interest often file only the combined equity line.
+    "equity": ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
+    # Many companies file debt only together with finance (capital) lease obligations.
+    "debt_total": ["LongTermDebt", "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"],
+    "debt_noncurrent": ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"],
+    "debt_current": ["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent", "DebtCurrent"],
     "shares": ["dei:EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"],
+    # Companies with several share classes file no single share count (the per-class counts are
+    # not in the SEC company facts). Their basic weighted average share count is used instead.
+    "shares_weighted": ["WeightedAverageNumberOfSharesOutstandingBasic"],
 }
 _METRIC_TAG_SET = tuple(dict.fromkeys(tag for tags in _METRIC_TAGS.values() for tag in tags))
+# Compact facts: per company, only the tags the statements and metrics read, saved as a small
+# gzip file beside the full SEC companyfacts file (which is several MB per company). Later runs
+# read the compact file first and open the full file only for a tag outside this set.
+_COMPACT_FACTS_VERSION = 1
+_ACCEPTANCE_TIMES_VERSION = 1
+_COVER_COUNTS_VERSION = 1
+_COMPACT_TAGS = tuple(sorted({*_PRIORITY_COMPANY_FACT_TAGS, *_METRIC_TAG_SET}))
+_COMPACT_ROW_FIELDS = ("end", "start", "val", "accn", "form", "fy", "fp", "frame", "filed")
 
 FUNDAMENTAL_METRICS = (
     "ttm_revenue",
@@ -144,12 +160,16 @@ _PRICE_METRICS = frozenset({"market_cap", "pe_ratio", "ps_ratio", "pb_ratio"})
 _SPLIT_DETECT_TAGS = ("EarningsPerShareDiluted", "EarningsPerShareBasic")
 _SPLIT_SHARES_TAG = "WeightedAverageNumberOfDilutedSharesOutstanding"
 _PER_SHARE_KEYS = frozenset({"eps_diluted"})
-_SHARE_COUNT_KEYS = frozenset({"shares"})
+_SHARE_COUNT_KEYS = frozenset({"shares", "shares_weighted"})
 _DEFAULT_SPLIT_HISTORY = object()
 _UNSET = object()
 # A fact whose latest filed period ended more than this long before the date is too old to use
 # as "current": the metric is None instead of carrying an old number forward.
 _METRIC_STALE_DAYS = 548
+# Filed share counts of one company that differ by more than this (after converting both to
+# one share basis) cannot both be right: one was filed at the wrong scale. Real changes between
+# filings (buybacks, offerings, mergers) are far smaller; scale errors are 1,000 or 1,000,000.
+_SHARE_COUNT_MAX_DISAGREEMENT = 50.0
 
 def _parse_dt(value: Any) -> datetime | None:
     if isinstance(value, datetime):
@@ -313,7 +333,19 @@ class _CompanyTimeline:
     kept in memory; every filing's availability is kept for all tags.
     """
 
-    def __init__(self, cik: str, payload: dict[str, Any], tags: Iterable[str], source_url: str, fetched_at: str):
+    def __init__(
+        self,
+        cik: str,
+        payload: dict[str, Any],
+        tags: Iterable[str],
+        source_url: str,
+        fetched_at: str,
+        *,
+        filings: dict[str, Any] | None = None,
+        us_gaap_tags: list[str] | None = None,
+    ):
+        """``filings`` and ``us_gaap_tags`` come from a compact facts file, whose ``payload``
+        holds only some tags: they carry the filing index and tag list of the full file."""
         self.cik = cik
         self.source_url = source_url
         self.fetched_at = fetched_at
@@ -321,6 +353,7 @@ class _CompanyTimeline:
         self.series: dict[str, dict[str, _Series]] = {}
         self.loaded_tags: set[str] = set()
         self.filing_filed: dict[str, str] = {}
+        self.filing_form: dict[str, str] = {}
         self.filing_ts: dict[str, float] = {}
         self.filing_published: dict[str, str] = {}
         self.acceptance_loaded = False
@@ -329,8 +362,11 @@ class _CompanyTimeline:
         facts = payload.get("facts") if isinstance(payload, dict) else None
         facts = facts if isinstance(facts, dict) else {}
         us_gaap = facts.get("us-gaap") if isinstance(facts.get("us-gaap"), dict) else {}
-        self.us_gaap_tags = sorted(us_gaap)
-        for taxonomy in facts.values():
+        self.us_gaap_tags = sorted(us_gaap) if us_gaap_tags is None else list(us_gaap_tags)
+        for key, entry in (filings or {}).items():
+            self.filing_filed[_intern(key)] = _intern(str(entry[0]))
+            self.filing_form[_intern(key)] = _intern(str(entry[1] or ""))
+        for taxonomy in facts.values() if filings is None else ():
             if not isinstance(taxonomy, dict):
                 continue
             for fact in taxonomy.values():
@@ -341,6 +377,7 @@ class _CompanyTimeline:
                             key = self.filing_key(row)
                             if key not in self.filing_filed:
                                 self.filing_filed[key] = _intern(str(row["filed"]))
+                                self.filing_form[key] = _intern(str(row.get("form") or ""))
         for key, filed in self.filing_filed.items():
             ts = _available_from_filed(filed)
             if ts is not None:
@@ -476,6 +513,23 @@ class _CompanyTimeline:
                 yield series_unit, rows[index], series.ts[index]
 
 
+_BARE_TICKER = re.compile(r"[A-Za-z]{1,6}([.\-/ ][A-Za-z]{1,2})?")  # no digits: "SP500" is an index name, not a ticker
+
+
+def _as_symbol_list(symbols: Any) -> list:
+    """The universe as a list. A bare string is one ticker ("AAPL", "BRK.B"); any other string
+    (an index name such as "S&P 500") is an error, because LumiBot has no index membership lists
+    and walking the string letter by letter returned a table of empty rows without a word."""
+    if isinstance(symbols, str):
+        if _BARE_TICKER.fullmatch(symbols.strip()):
+            return [symbols.strip()]
+        raise ValueError(
+            f"A universe must be a list of tickers, for example ['AAPL', 'MSFT']; got the string {symbols!r}. "
+            "LumiBot has no index membership lists: pass the tickers you want to screen."
+        )
+    return list(symbols)
+
+
 class SECFundamentals:
     """Direct SEC EDGAR client with mandatory local caching and point-in-time helpers."""
 
@@ -538,6 +592,11 @@ class SECFundamentals:
         self._timelines: dict[str, _CompanyTimeline] = {}
         self._timeline_locks: dict[str, threading.Lock] = {}
         self._timeline_locks_guard = threading.Lock()
+        self._cover_counts: dict[tuple[str, str], dict[str, Any] | None] = {}
+        self._cover_counts_lock = threading.Lock()
+        self._cover_count_files: dict[str, dict[str, Any]] = {}
+        self._as_traded_memo: dict[str, tuple[Any, "_AsTradedPrices"]] = {}
+        self._as_traded_lock = threading.Lock()
 
     @staticmethod
     def _cache_meta_path(cache_path: Path) -> Path:
@@ -823,14 +882,25 @@ class SECFundamentals:
             return mapping
 
     def ticker_to_cik(self, symbol: str) -> str:
+        """SEC company id for a ticker.
+
+        The SEC ticker file writes a share class with a dash ("AB-B"). Brokers and data
+        providers also write it with a dot, a slash or a space ("AB.B", "AB/B", "AB B"), so
+        those spellings are looked up as the dash form when the ticker is not found as given.
+        """
         symbol_upper = str(symbol).upper().strip()
-        cik = self._ticker_map().get(symbol_upper)
+        tickers = self._ticker_map()
+        cik = tickers.get(symbol_upper)
+        if cik is None:
+            dashed = re.sub(r"[./ ]", "-", symbol_upper)
+            if dashed != symbol_upper:
+                cik = tickers.get(dashed)
         if cik is None:
             raise SECTickerNotFoundError(f"No SEC CIK found for ticker {symbol!r}.")
         return cik
 
-    def _get_submissions_payload(self, symbol: str) -> dict[str, Any]:
-        cik = self.ticker_to_cik(symbol)
+    def _get_submissions_payload(self, symbol: str, cik: str | None = None) -> dict[str, Any]:
+        cik = cik or self.ticker_to_cik(symbol)
         url = f"{SEC_DATA_BASE_URL}/submissions/CIK{cik}.json"
         cache_path = self._cache_path("submissions", f"CIK{cik}.json")
         payload = self._get_json(
@@ -852,6 +922,120 @@ class SECFundamentals:
         return self._filter_submissions_as_of(self._get_submissions_payload(symbol), as_of_dt)
 
     # ------------------------------------------------------------------
+    # Listings: companies that sold shares to the public for the first time
+    # ------------------------------------------------------------------
+
+    def _listings_table(self):
+        from .listings import TABLE_RELATIVE_PATH, TABLE_REMOTE_RELATIVE, ListingsTable
+
+        cached = getattr(self, "_listings_cache", None)
+        if cached is not None:
+            return cached
+        path = self._cache_path(*TABLE_RELATIVE_PATH)
+        if not path.exists():
+            self._pull_remote(path, TABLE_REMOTE_RELATIVE)
+        if not path.exists():
+            raise FileNotFoundError(
+                "The SEC listings table is not built yet. Build it once with "
+                "self.fundamentals.build_listings_table(years) (about 20 minutes for 2019 to today, "
+                "public SEC files only) or point the shared backtest cache at a copy."
+            )
+        self._listings_cache = ListingsTable.load(path)
+        return self._listings_cache
+
+    def get_listings(
+        self,
+        start: Any | None = None,
+        end: Any | None = None,
+        *,
+        as_of: Any | None = None,
+        kinds: Any = ("operating_company",),
+    ):
+        """Companies whose first final prospectus (SEC form 424B4 or 424B1) is dated in [start, end].
+
+        One row per company, including companies later delisted, acquired or bankrupt:
+        ``cik``, ``name``, ``ticker`` (as printed on the prospectus), ``prospectus_date``,
+        ``form``, ``kind`` (``operating_company``, ``blank_check`` or ``other`` for funds and
+        finance subsidiaries; ``kinds`` picks which, operating companies by default), ``sic``,
+        ``delisting_filed`` (the first published delisting or deregistration notice after the prospectus;
+        confirmed exchange transfers for the same security class are excluded) and
+        ``prospectus_url``. Point in time: in a backtest nothing after the strategy clock is
+        returned. The first trade is normally 0 to 2 business days before ``prospectus_date``;
+        read it from the stock's first daily bar.
+        """
+        import pandas as pd
+
+        as_of_dt = self._resolve_as_of(as_of)
+        lo = start if start is not None else date(1900, 1, 1)
+        hi = end if end is not None else as_of_dt
+        rows = self._listings_table().between(lo, hi, as_of=as_of_dt, kinds=kinds)
+        columns = ["cik", "name", "ticker", "prospectus_date", "form", "kind", "sic", "delisting_filed", "prospectus_url"]
+        return pd.DataFrame(rows, columns=columns)
+
+    def get_listing(self, symbol: str, *, as_of: Any | None = None) -> dict[str, Any] | None:
+        """The listing row printed under ``symbol`` and public at ``as_of``, or None."""
+        return self._listings_table().for_symbol(symbol, as_of=self._resolve_as_of(as_of))
+
+    def build_listings_table(self, years: Iterable[int], *, progress: Any | None = None):
+        """Build (or rebuild) the listings table from public SEC files and save it to the local
+        cache and the shared backtest cache. Uses the normal SEC rate limit (10 requests a second);
+        only the first ``PROSPECTUS_HEAD_BYTES`` of each prospectus are read."""
+        from .listings import (
+            PROSPECTUS_HEAD_BYTES,
+            TABLE_RELATIVE_PATH,
+            TABLE_REMOTE_RELATIVE,
+            build_listings,
+        )
+
+        def fetch_text(url: str) -> str:
+            self._rate_limit()
+            response = requests.get(url, headers=self._archive_headers(), timeout=60)
+            response.raise_for_status()
+            return gzip.decompress(response.content).decode("latin-1") if url.endswith(".gz") else response.text
+
+        def fetch_head(url: str) -> str:
+            self._rate_limit()
+            with requests.get(url, headers=self._archive_headers(), timeout=60, stream=True) as response:
+                response.raise_for_status()
+                chunks, size = [], 0
+                for chunk in response.iter_content(65536):
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if size >= PROSPECTUS_HEAD_BYTES:
+                        break
+            return b"".join(chunks).decode("utf-8", errors="replace")
+
+        def fetch_submissions(cik: int) -> dict[str, Any]:
+            identifier = f"{int(cik):010d}"
+            payload = self._get_submissions_payload("", cik=identifier)
+            historical = []
+            for file in payload.get("filings", {}).get("files", ()):
+                name = file["name"]
+                if not re.fullmatch(rf"CIK{identifier}-submissions-\d+\.json", name):
+                    raise ValueError("Unexpected SEC submissions archive name")
+                historical.append(self._get_json(
+                    f"{SEC_DATA_BASE_URL}/submissions/{name}",
+                    self._cache_path("submissions", name),
+                    mutable=True,
+                    remote_relative=f"sec/submissions/{name}",
+                ))
+            return {**payload, "historical_filings": historical}
+
+        table = build_listings(
+            self,
+            years,
+            fetch_text=fetch_text,
+            fetch_head=fetch_head,
+            fetch_submissions=fetch_submissions,
+            progress=progress,
+        )
+        path = self._cache_path(*TABLE_RELATIVE_PATH)
+        table.save(path)
+        self._push_remote(path, TABLE_REMOTE_RELATIVE)
+        self._listings_cache = table
+        return table
+
+    # ------------------------------------------------------------------
     # Point-in-time fact table (parsed once per process per company)
     # ------------------------------------------------------------------
 
@@ -867,6 +1051,85 @@ class SECFundamentals:
         payload = self._get_json(url, cache_path, mutable=True, remote_relative=remote_relative)
         return payload if isinstance(payload, dict) else {}
 
+    def _compact_facts_location(self, cik: str) -> tuple[Path, str]:
+        return (
+            self._cache_path("companyfacts_compact", f"CIK{cik}.json.gz"),
+            f"sec/companyfacts_compact/CIK{cik}.json.gz",
+        )
+
+    def _load_compact_facts(self, cik: str) -> dict[str, Any] | None:
+        """The company's compact facts file, if a usable one is in the local or shared cache.
+
+        It is exactly as fresh as the full file it was built from (it carries that file's SEC
+        fetch time), so the same freshness rules decide whether it can be used.
+        """
+        cache_path, remote_relative = self._compact_facts_location(cik)
+        from_remote = False
+        if not self._cache_is_usable(cache_path, mutable=True):
+            if not self._pull_remote(cache_path, remote_relative):
+                return None
+            from_remote = True
+        try:
+            with gzip.open(cache_path, "rt", encoding="utf-8") as handle:
+                compact = json.load(handle)
+        except (OSError, ValueError, EOFError):
+            return None
+        if not isinstance(compact, dict) or compact.get("version") != _COMPACT_FACTS_VERSION:
+            return None
+        if not set(_COMPACT_TAGS) <= set(compact.get("tags") or ()):
+            return None
+        meta_path = self._cache_meta_path(cache_path)
+        if compact.get("fetched_at") and (from_remote or not meta_path.exists()):
+            meta_path.write_text(json.dumps({"fetched_at": compact["fetched_at"]}), encoding="utf-8")
+        if from_remote and not self._cache_is_usable(cache_path, mutable=True):
+            return None
+        facts: dict[str, Any] = {}
+        for taxonomy, by_name in (compact.get("facts") or {}).items():
+            facts[taxonomy] = {
+                name: {"units": {unit: [dict(zip(_COMPACT_ROW_FIELDS, row)) for row in rows] for unit, rows in units.items()}}
+                for name, units in by_name.items()
+            }
+        compact["facts"] = facts
+        return compact
+
+    def _store_compact_facts(self, cik: str, payload: dict[str, Any], timeline: _CompanyTimeline, fetched_at: str) -> None:
+        """Save the compact facts file built from the full ``payload`` (best effort)."""
+        source = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
+        facts: dict[str, Any] = {}
+        for tag in _COMPACT_TAGS:
+            taxonomy_name, _, name = tag.rpartition(":")
+            taxonomy = source.get(taxonomy_name or "us-gaap")
+            fact = taxonomy.get(name) if isinstance(taxonomy, dict) else None
+            units = fact.get("units") if isinstance(fact, dict) else None
+            if not isinstance(units, dict):
+                continue
+            kept = {
+                unit: [[row.get(field) for field in _COMPACT_ROW_FIELDS] for row in rows if isinstance(row, dict)]
+                for unit, rows in units.items()
+                if isinstance(rows, list)
+            }
+            facts.setdefault(taxonomy_name or "us-gaap", {})[name] = kept
+        compact = {
+            "version": _COMPACT_FACTS_VERSION,
+            "cik": cik,
+            "fetched_at": fetched_at,
+            "tags": list(_COMPACT_TAGS),
+            "us_gaap_tags": timeline.us_gaap_tags,
+            "filings": {key: [filed, timeline.filing_form.get(key, "")] for key, filed in timeline.filing_filed.items()},
+            "facts": facts,
+        }
+        cache_path, remote_relative = self._compact_facts_location(cik)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_name(f"{cache_path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+            with gzip.open(tmp_path, "wt", encoding="utf-8") as handle:
+                json.dump(compact, handle, separators=(",", ":"))
+            os.replace(tmp_path, cache_path)
+            self._cache_meta_path(cache_path).write_text(json.dumps({"fetched_at": fetched_at}), encoding="utf-8")
+        except OSError:
+            return
+        self._push_remote(cache_path, remote_relative)
+
     def _timeline_lock(self, cik: str) -> threading.Lock:
         with self._timeline_locks_guard:
             lock = self._timeline_locks.get(cik)
@@ -880,7 +1143,9 @@ class SECFundamentals:
         return time.monotonic() - timeline.loaded_at <= self.mutable_cache_ttl_seconds
 
     def _timeline(self, symbol: str, extra_tags: Iterable[str] = ()) -> _CompanyTimeline:
-        cik = self.ticker_to_cik(symbol)
+        return self._timeline_for_cik(self.ticker_to_cik(symbol), extra_tags)
+
+    def _timeline_for_cik(self, cik: str, extra_tags: Iterable[str] = ()) -> _CompanyTimeline:
         extra = [tag for tag in extra_tags if tag]
         timeline = self._timelines.get(cik)
         if timeline is not None and self._timeline_is_fresh(timeline) and all(t in timeline.loaded_tags for t in extra):
@@ -895,11 +1160,24 @@ class SECFundamentals:
                         timeline.add_tags(payload.get("facts") or {}, missing)
                 return timeline
             url, cache_path, _remote_relative = self._companyfacts_location(cik)
-            payload = self._load_companyfacts_payload(cik)
-            tags = set(_PRIORITY_COMPANY_FACT_TAGS) | set(_METRIC_TAG_SET) | set(extra)
+            tags = set(_COMPACT_TAGS) | set(extra)
             if timeline is not None:
                 tags |= timeline.loaded_tags
-            rebuilt = _CompanyTimeline(cik, payload, tags, url, self._cache_fetched_at(cache_path))
+            compact = self._load_compact_facts(cik)
+            if compact is not None:
+                rebuilt = _CompanyTimeline(
+                    cik, compact, _COMPACT_TAGS, url, str(compact.get("fetched_at") or ""),
+                    filings=compact.get("filings") or {}, us_gaap_tags=compact.get("us_gaap_tags") or [],
+                )
+                missing = tags - rebuilt.loaded_tags
+                if missing:  # a tag outside the compact set: read it from the full file
+                    payload = self._load_companyfacts_payload(cik)
+                    rebuilt.add_tags(payload.get("facts") or {}, missing)
+            else:
+                payload = self._load_companyfacts_payload(cik)
+                fetched_at = self._cache_fetched_at(cache_path)
+                rebuilt = _CompanyTimeline(cik, payload, tags, url, fetched_at)
+                self._store_compact_facts(cik, payload, rebuilt, fetched_at)
             self._timelines[cik] = rebuilt
             return rebuilt
 
@@ -912,14 +1190,8 @@ class SECFundamentals:
         with self._timeline_lock(timeline.cik):
             if timeline.acceptance_loaded:
                 return
-            acceptance: dict[str, str] = {}
             try:
-                recent = self._get_submissions_payload(symbol).get("filings", {}).get("recent", {})
-                accessions = recent.get("accessionNumber") or []
-                accepted = recent.get("acceptanceDateTime") or []
-                for index, accession in enumerate(accessions):
-                    if index < len(accepted) and accepted[index]:
-                        acceptance[str(accession)] = str(accepted[index])
+                acceptance = self._load_acceptance_times(symbol, timeline.cik)
             except Exception:
                 # Without acceptance times every filing stays at the conservative
                 # "next day" availability. Never retried within this process.
@@ -927,19 +1199,117 @@ class SECFundamentals:
             with timeline.lock:
                 timeline.apply_acceptance(acceptance)
 
+    def _acceptance_times_location(self, cik: str) -> tuple[Path, str]:
+        name = f"CIK{cik}.v{_ACCEPTANCE_TIMES_VERSION}.json"
+        return self._cache_path("submissions_acceptance", name), f"sec/submissions_acceptance/{name}"
+
+    def _load_acceptance_times(self, symbol: str, cik: str) -> dict[str, str]:
+        """Accession number -> SEC acceptance time for a company's recent filings.
+
+        PERF: only these two columns of the company's submissions file are used, and that file
+        is hundreds of kilobytes. They are kept in a small file of their own (local and shared
+        cache) that carries the submissions file's SEC fetch time, so the same freshness rules
+        decide whether it can be used. A missing or stale small file is rebuilt from the
+        submissions file exactly as before.
+        """
+        cache_path, remote_relative = self._acceptance_times_location(cik)
+        from_remote = False
+        usable = self._cache_is_usable(cache_path, mutable=True)
+        if not usable and self._pull_remote(cache_path, remote_relative):
+            from_remote = True
+        if usable or from_remote:
+            try:
+                stored = json.loads(cache_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                stored = None
+            if isinstance(stored, dict) and isinstance(stored.get("acceptance"), dict):
+                meta_path = self._cache_meta_path(cache_path)
+                if stored.get("fetched_at") and (from_remote or not meta_path.exists()):
+                    meta_path.write_text(json.dumps({"fetched_at": stored["fetched_at"]}), encoding="utf-8")
+                if self._cache_is_usable(cache_path, mutable=True):
+                    return {str(key): str(value) for key, value in stored["acceptance"].items()}
+        payload = self._get_submissions_payload(symbol, cik)
+        recent = payload.get("filings", {}).get("recent", {})
+        accessions = recent.get("accessionNumber") or []
+        accepted = recent.get("acceptanceDateTime") or []
+        acceptance: dict[str, str] = {}
+        for index, accession in enumerate(accessions):
+            if index < len(accepted) and accepted[index]:
+                acceptance[str(accession)] = str(accepted[index])
+        fetched_at = str(payload.get("fetched_at") or "")
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_name(f"{cache_path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+            tmp_path.write_text(
+                json.dumps({"cik": cik, "fetched_at": fetched_at, "acceptance": acceptance}, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, cache_path)
+            self._cache_meta_path(cache_path).write_text(json.dumps({"fetched_at": fetched_at}), encoding="utf-8")
+        except OSError:
+            return acceptance
+        self._push_remote(cache_path, remote_relative)
+        return acceptance
+
+    def _prefetch_acceptance_times(self, symbols: list[str], as_of: Any | None) -> None:
+        """Load, in parallel, the acceptance times the companies in ``symbols`` need at ``as_of``.
+
+        The same companies and the same files as the per-company lookup that follows; only the
+        waiting is shared instead of one company after another.
+        """
+        try:
+            as_ts = _timestamp(self._resolve_as_of(as_of))
+        except Exception:
+            return  # the per-company lookup reports the problem as before
+        needed: list[tuple[str, _CompanyTimeline]] = []
+        for symbol in symbols:
+            try:
+                timeline = self._timelines.get(self.ticker_to_cik(symbol))
+            except Exception:
+                continue
+            if timeline is not None and not timeline.acceptance_loaded and timeline.needs_acceptance(as_ts):
+                needed.append((symbol, timeline))
+        if len(needed) < 2:
+            return
+        with ThreadPoolExecutor(max_workers=min(8, len(needed)), thread_name_prefix="sec-acceptance") as pool:
+            list(pool.map(lambda item: self._ensure_acceptance(item[0], item[1], as_ts), needed))
+
+    def _timeline_ready(self, symbol: str) -> bool:
+        try:
+            timeline = self._timelines.get(self.ticker_to_cik(symbol))
+        except Exception:
+            return False
+        return timeline is not None and self._timeline_is_fresh(timeline)
+
     def _point_in_time(self, symbol: str, as_of: Any | None, extra_tags: Iterable[str] = ()):
         as_of_dt = self._resolve_as_of(as_of)
         as_ts = _timestamp(as_of_dt)
         timeline = self._timeline(symbol, extra_tags)
+        # The ticker map is today's. On a date before the current registrant had filed anything,
+        # use the registrant that filed for the same business then (company_records.py).
+        while timeline.state_index(as_ts) == 0 and timeline.cik in PREDECESSOR_CIK:
+            try:
+                timeline = self._timeline_for_cik(PREDECESSOR_CIK[timeline.cik], extra_tags)
+            except Exception:
+                break
         self._ensure_acceptance(symbol, timeline, as_ts)
         return as_of_dt, as_ts, timeline
+
+    def _has_filings_at(self, symbol: str, as_of: Any | None) -> bool:
+        """True unless the company is known to have filed nothing by ``as_of`` (then no price is needed)."""
+        try:
+            _as_of_dt, as_ts, timeline = self._point_in_time(symbol, as_of)
+            return self._no_history_reason(symbol, timeline, as_ts) is None
+        except Exception:
+            return True  # unknown: keep the old behavior and let get_metrics report it
 
     def _no_history_reason(self, symbol: str, timeline: _CompanyTimeline, as_ts: float) -> str | None:
         """Why a ticker has no SEC history at ``as_ts``, when its registrant had filed nothing yet.
 
         The SEC ticker map is today's: after a reorganization a ticker points at the new
         registrant, whose filings start at the reorganization. SEC data does not link it to
-        its predecessor registrant, so LumiBot does not guess one.
+        its predecessor registrant. Known predecessors are listed in ``company_records.py``
+        and used automatically; for any other ticker LumiBot does not guess one.
         """
         if timeline.state_index(as_ts) > 0:
             return None
@@ -1003,7 +1373,7 @@ class SECFundamentals:
         """
         started = time.perf_counter()
         requests_before = self.request_count
-        unique = list(dict.fromkeys(str(symbol).upper().strip() for symbol in symbols if str(symbol or "").strip()))
+        unique = list(dict.fromkeys(str(symbol).upper().strip() for symbol in _as_symbol_list(symbols) if str(symbol or "").strip()))
         self._ticker_map()
 
         def load(symbol: str) -> tuple[str, str, str | None]:
@@ -1020,6 +1390,13 @@ class SECFundamentals:
                 return symbol, "error", f"{type(exc).__name__}: {exc}"
             if not timeline.series:
                 return symbol, "missing", "no_us_gaap_facts"
+            predecessor = PREDECESSOR_CIK.get(timeline.cik)
+            while predecessor:  # earlier registrants of the same business, for dates before the change
+                try:
+                    self._timeline_for_cik(predecessor)
+                except Exception:
+                    break
+                predecessor = PREDECESSOR_CIK.get(predecessor)
             if include_submissions:
                 self._ensure_acceptance(symbol, timeline, None, force=True)
             return symbol, "loaded", None
@@ -1504,8 +1881,18 @@ class SECFundamentals:
 
         Price-based metrics (``market_cap``, ``pe_ratio``, ``ps_ratio``, ``pb_ratio``) use
         ``price`` when given, otherwise the strategy's last price at the current bar. ``price``
-        is the price as traded on ``as_of``. A strategy price from split-adjusted backtest data
-        is converted back to the price traded that day.
+        is the price as traded on ``as_of``.
+
+        Market cap rule: shares outstanding on the ``as_of`` share basis x the price a share
+        traded at on ``as_of``. A backtest price adjusted for later splits or dividends is
+        first turned back into the price traded that day (from the data source's as-traded
+        closes when it has them, otherwise from the splits its price data lists). When that
+        is not possible the value is None with a reason: an adjusted price is never
+        multiplied by a share count as if it had traded.
+
+        Share counts: a filed count that is more than 50 times away from the company's other
+        filed share counts (a filing at the wrong scale) is not used; see
+        ``_filed_share_count``.
 
         Stock splits: diluted EPS, shares outstanding and book value per share are converted to
         the share basis in force at ``as_of`` (a filing made before a 10-for-1 split reports
@@ -1521,19 +1908,23 @@ class SECFundamentals:
             raise ValueError(f"Unknown fundamental metric(s) {unknown}. Choose from: {', '.join(FUNDAMENTAL_METRICS)}.")
         as_of_dt, as_ts, timeline = self._point_in_time(symbol, as_of)
         context = _MetricContext(self, timeline, as_of_dt, as_ts)
-        price_loader = self._price_source_splits(symbol)
+        context.symbol = str(symbol).upper().strip()
+        sec_events = _sec_split_events(timeline)
+        price_loader = self._price_source_splits(symbol, sec_events)
         context.basis = _SplitBasis(
-            _sec_split_events(timeline),
+            sec_events,
             _sec_horizon(timeline),
             price_loader=price_loader,
             fallback_loader=lambda: self._external_split_history(symbol),
         )
-        if any(name in _PRICE_METRICS for name in requested):
+        no_history = self._no_history_reason(symbol, timeline, as_ts)
+        # PERF: a company with no filing yet has no price metric either way; loading its price
+        # would only download history (one request per company in a many-company screen).
+        if not no_history and any(name in _PRICE_METRICS for name in requested):
             context.price, context.price_reason = self._metric_price(symbol, price, context, price_loader)
         values: dict[str, Any] = {}
         reasons: dict[str, str] = {}
         periods: dict[str, Any] = {}
-        no_history = self._no_history_reason(symbol, timeline, as_ts)
         with timeline.lock:
             for name in requested:
                 if no_history:
@@ -1567,22 +1958,64 @@ class SECFundamentals:
     ):
         """``get_metrics`` for a whole universe, as a pandas DataFrame (one row per symbol).
 
-        Columns are the metrics plus ``reasons`` (a dict of why each missing value is None).
+        Columns are the metrics, ``cik`` (the SEC company id the values came from: two tickers
+        of one company, such as two share classes, share it) and ``reasons`` (a dict of why
+        each missing value is None).
         Symbols the SEC does not cover get a row of None. ``prices`` maps symbol to price;
         symbols without one use the strategy's last price.
         """
         import pandas as pd
 
         requested = list(FUNDAMENTAL_METRICS) if metrics is None else [str(name) for name in metrics]
+        symbols = _as_symbol_list(symbols)
+        unknown = [name for name in requested if name not in FUNDAMENTAL_METRICS]
+        if unknown:  # a misspelt name blanked every value with the reason buried in a dict column
+            raise ValueError(f"Unknown fundamental metric(s) {unknown}. Choose from: {', '.join(FUNDAMENTAL_METRICS)}.")
         symbol_list = list(dict.fromkeys(str(symbol).upper().strip() for symbol in symbols if str(symbol or "").strip()))
+        given_prices = {str(key).upper() for key, value in (prices or {}).items() if value is not None}
+        stored = self._stored_metric_rows([s for s in symbol_list if s not in given_prices], requested, as_of)
+        if stored:
+            # PERF: rows built ahead of time (metrics_history.py) need no SEC load and no price
+            # history here. Each row is get_metrics at an earlier session close, so no look-ahead.
+            all_symbols, symbol_list = symbol_list, [s for s in symbol_list if s not in stored]
+            if not symbol_list:
+                frame = pd.DataFrame.from_dict(
+                    {s: stored[s] for s in all_symbols}, orient="index", columns=[*requested, "cik", "reasons"], dtype=object
+                )
+                frame.index.name = "symbol"
+                return frame
+            # The stored rows cover this date, so they are the screen's source: a symbol they leave
+            # out (no filing data or no reliable close that day) gets no value. Pricing it live would
+            # download its history (one request per left-out company, hundreds in an S&P 500 screen).
+            # Symbols with a given price are computed from that price as before.
+            given = [s for s in symbol_list if s in given_prices]
+            rest = self.get_metrics_table(given, requested, as_of=as_of, prices=prices, preload=preload) if given else None
+            reason = "not in the stored daily fundamentals table for this date (no filing data or no reliable close)"
+            missing = {**{name: None for name in requested}, "cik": None, "reasons": {name: reason for name in requested}}
+            rows = {
+                s: stored[s] if s in stored else (rest.loc[s].to_dict() if rest is not None and s in given else dict(missing))
+                for s in all_symbols
+            }
+            frame = pd.DataFrame.from_dict(rows, orient="index", columns=[*requested, "cik", "reasons"], dtype=object)
+            frame.index.name = "symbol"
+            return frame
         if preload:
-            self.preload(symbol_list)
+            # Companies already loaded and fresh need no second pass (one thread task each).
+            pending = [symbol for symbol in symbol_list if not self._timeline_ready(symbol)]
+            if pending:
+                self.preload(pending)
+        self._prefetch_acceptance_times(symbol_list, as_of)
         price_map = {str(key).upper(): value for key, value in (prices or {}).items()}
+        if any(name in _PRICE_METRICS for name in requested):
+            self._prefetch_as_traded_prices(
+                [s for s in symbol_list if price_map.get(s) is None and self._has_filings_at(s, as_of)]
+            )
         rows: dict[str, dict[str, Any]] = {}
         for symbol in symbol_list:
             try:
                 result = self.get_metrics(symbol, requested, as_of=as_of, price=price_map.get(symbol))
                 row = dict(result["values"])
+                row["cik"] = result["cik"]
                 row["reasons"] = result["reasons"]
             except SECTickerNotFoundError:
                 row = {name: None for name in requested}
@@ -1591,14 +2024,199 @@ class SECFundamentals:
                 row = {name: None for name in requested}
                 row["reasons"] = {name: f"SEC data unavailable: {type(exc).__name__}: {exc}" for name in requested}
             rows[symbol] = row
-        frame = pd.DataFrame.from_dict(rows, orient="index", columns=[*requested, "reasons"], dtype=object)
+        frame = pd.DataFrame.from_dict(rows, orient="index", columns=[*requested, "cik", "reasons"], dtype=object)
         frame.index.name = "symbol"
         return frame
 
-    def _price_source_splits(self, symbol: str):
+    def _stored_metric_rows(self, symbols: list[str], metrics: list[str], as_of: Any | None) -> dict[str, dict[str, Any]]:
+        """Stored daily rows usable at ``as_of`` (backtests only); {} when none apply."""
+        from . import metrics_history
+
+        if not symbols or self._resolved_cache_mode() != "backtest" or not metrics_history.reading_enabled():
+            return {}
+        try:
+            history = self.__dict__.get("_metrics_history")
+            if history is None:
+                history = self.__dict__["_metrics_history"] = metrics_history.MetricsHistory(self)
+            return history.lookup(symbols, metrics, self._resolve_as_of(as_of))
+        except Exception:
+            return {}  # stored rows are only a shortcut: compute as before
+
+    def _cover_share_counts(self, timeline: _CompanyTimeline, as_ts: float) -> dict[str, Any] | None:
+        """Per-class share counts from the cover page of the latest 10-K or 10-Q public at ``as_ts``.
+
+        The SEC company facts file leaves out values filed per share class, so a company with
+        several classes has no share count there. The filing's own XBRL data has them. Two small
+        SEC requests per filing (its file list and its XBRL data), cached like filing documents;
+        only made for a company with no usable share count. Returns None when nothing is found.
+        """
+        best: tuple[str, float] | None = None
+        with timeline.lock:
+            for key, ts in timeline.filing_ts.items():
+                if ts > as_ts or key.startswith("filed:"):
+                    continue
+                if not timeline.filing_form.get(key, "").startswith(("10-K", "10-Q")):
+                    continue
+                if best is None or ts > best[1]:
+                    best = (key, ts)
+        if best is None:
+            return None
+        accession, ts = best
+        memo_key = (timeline.cik, accession)
+        with self._cover_counts_lock:
+            if memo_key in self._cover_counts:
+                return self._cover_counts[memo_key]
+        try:
+            counts = self._load_cover_share_counts(timeline.cik, accession)
+        except Exception:
+            counts = None  # not retried in this process; the caller reports the share count as missing
+        result = None
+        if counts and counts.get("classes"):
+            result = {
+                **counts,
+                "accession_number": accession,
+                "form": timeline.filing_form.get(accession),
+                "filed": timeline.filing_filed.get(accession),
+                "available_at": _iso_from_timestamp(ts),
+            }
+        with self._cover_counts_lock:
+            self._cover_counts[memo_key] = result
+        return result
+
+    def _cover_counts_location(self, cik: str) -> tuple[Path, str]:
+        name = f"CIK{cik}.v{_COVER_COUNTS_VERSION}.json"
+        return self._cache_path("cover_share_counts", name), f"sec/cover_share_counts/{name}"
+
+    def _company_cover_counts(self, cik: str) -> dict[str, Any]:
+        """Accession number -> cover-page share counts already read for this company.
+
+        PERF: reading one filing's counts needs its file list and its XBRL data (megabytes).
+        The result is a few numbers and a filing never changes, so results are kept per
+        company in one small file (local and shared cache) and each filing is read once.
+        """
+        with self._cover_counts_lock:
+            known = self._cover_count_files.get(cik)
+        if known is not None:
+            return known
+        cache_path, remote_relative = self._cover_counts_location(cik)
+        if not cache_path.exists():
+            self._pull_remote(cache_path, remote_relative)
+        try:
+            stored = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stored = None
+        counts = stored.get("filings") if isinstance(stored, dict) else None
+        with self._cover_counts_lock:
+            return self._cover_count_files.setdefault(cik, counts if isinstance(counts, dict) else {})
+
+    def _load_cover_share_counts(self, cik: str, accession: str) -> dict[str, Any] | None:
+        known = self._company_cover_counts(cik)
+        with self._cover_counts_lock:
+            if accession in known:
+                return known[accession]
+        counts = self._read_cover_share_counts(cik, accession)
+        cache_path, remote_relative = self._cover_counts_location(cik)
+        with self._cover_counts_lock:
+            known[accession] = counts
+            body = json.dumps({"cik": cik, "filings": known}, separators=(",", ":"))
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_name(f"{cache_path.name}.tmp-{os.getpid()}-{threading.get_ident()}")
+            tmp_path.write_text(body, encoding="utf-8")
+            os.replace(tmp_path, cache_path)
+        except OSError:
+            return counts
+        self._push_remote(cache_path, remote_relative)
+        return counts
+
+    def _read_cover_share_counts(self, cik: str, accession: str) -> dict[str, Any] | None:
+        derived = self._cache_path("filings", cik, accession, "cover_share_counts.json")
+        if derived.exists():
+            return json.loads(derived.read_text(encoding="utf-8"))
+        safe_accession = re.sub(r"[^A-Za-z0-9_.=-]+", "_", str(accession)).strip("_")
+
+        def fetch(name: str) -> str:
+            safe_name = re.sub(r"[^A-Za-z0-9_.=-]+", "_", name).strip("_")
+            return self._get_text(
+                self._filing_url(cik, accession, name),
+                self._cache_path("filings", cik, accession, name),
+                remote_relative=f"sec/filings/{cik}/{safe_accession}/{safe_name}",
+            )
+
+        listing = json.loads(fetch("index.json"))
+        names = [str(item.get("name") or "") for item in (listing.get("directory") or {}).get("item") or []]
+        instance = [name for name in names if name.endswith("_htm.xml")] or [
+            name
+            for name in names
+            if name.endswith(".xml")
+            and not re.search(r"(_cal|_def|_lab|_pre)\.xml$", name)
+            and name != "FilingSummary.xml"
+            and not re.match(r"R\d+\.xml$", name)
+        ]
+        if not instance:
+            return None
+        counts = _cover_share_counts_from_xbrl(fetch(instance[0]))
+        derived.parent.mkdir(parents=True, exist_ok=True)
+        derived.write_text(json.dumps(counts), encoding="utf-8")
+        return counts
+
+    def _backtest_data_source(self):
+        strategy = self.strategy
+        if strategy is None or not bool(getattr(strategy, "is_backtesting", False)):
+            return None
+        return getattr(getattr(strategy, "broker", None), "data_source", None)
+
+    def _as_traded_prices(self, symbol: str) -> "_AsTradedPrices | None":
+        """The backtest price source's as-traded daily closes for ``symbol``, or None.
+
+        A price source whose backtest prices are adjusted (for splits, and often dividends)
+        can implement ``get_backtest_as_traded_daily_closes(asset)`` returning a daily frame
+        with ``close`` (the close its backtest prices use) and ``as_traded_close`` (the close
+        actually traded that day). Their ratio on a day turns any of that day's backtest
+        prices into the price traded, and a jump in the ratio dates a stock split exactly.
+        """
+        data_source = self._backtest_data_source()
+        getter = getattr(data_source, "get_backtest_as_traded_daily_closes", None)
+        if not callable(getter):
+            return None
+        key = str(symbol).upper().strip()
+        try:
+            from lumibot.entities import Asset
+
+            frame = getter(Asset(key, asset_type="stock"))
+        except Exception:
+            frame = None
+        if frame is None or getattr(frame, "empty", True):
+            return None
+        with self._as_traded_lock:
+            known = self._as_traded_memo.get(key)
+            if known is not None and known[0] is frame:
+                return known[1]
+        prices = _AsTradedPrices.from_frame(frame)
+        with self._as_traded_lock:
+            self._as_traded_memo[key] = (frame, prices)
+        return prices
+
+    def _prefetch_as_traded_prices(self, symbols: list[str]) -> None:
+        """Let the price source load as-traded closes for a whole universe in grouped requests."""
+        data_source = self._backtest_data_source()
+        prefetch = getattr(data_source, "prefetch_backtest_as_traded_daily_closes", None)
+        if not callable(prefetch) or not symbols:
+            return
+        try:
+            from lumibot.entities import Asset
+
+            prefetch([Asset(symbol, asset_type="stock") for symbol in symbols])
+        except Exception:
+            # Only a shortcut: each symbol is loaded (and its failure reported) when it is read.
+            pass
+
+    def _price_source_splits(self, symbol: str, sec_events=()):
         """Loader for the backtest price data's split history.
 
-        Returns ``(events, start, end, label, frame, data_source)`` or None.
+        Returns ``(events, start, end, label, frame, data_source)`` or None. The split history
+        is the price data's own ``stock_splits`` column when it has one, otherwise the splits
+        its as-traded closes show (see ``_as_traded_prices``).
         """
         cached: dict[str, Any] = {}
 
@@ -1606,19 +2224,25 @@ class SECFundamentals:
             if "value" in cached:
                 return cached["value"]
             cached["value"] = None
-            strategy = self.strategy
-            if strategy is None or not bool(getattr(strategy, "is_backtesting", False)):
+            data_source = self._backtest_data_source()
+            if data_source is None:
                 return None
-            data_source = getattr(getattr(strategy, "broker", None), "data_source", None)
+            traded = self._as_traded_prices(symbol)
+            if traded is not None and traded.days:
+                cached["value"] = (
+                    traded.split_events(sec_events), traded.days[0], traded.days[-1],
+                    "the backtest price data", None, data_source,
+                )
+                return cached["value"]
             getter = getattr(data_source, "_get_backtest_daily_corporate_action_frame", None)
-            if not callable(getter):
-                return None
-            try:
-                from lumibot.entities import Asset
+            frame = None
+            if callable(getter):
+                try:
+                    from lumibot.entities import Asset
 
-                frame = getter(Asset(str(symbol).upper(), asset_type="stock"))
-            except Exception:
-                frame = None
+                    frame = getter(Asset(str(symbol).upper(), asset_type="stock"))
+                except Exception:
+                    frame = None
             if frame is None or getattr(frame, "empty", True) or "stock_splits" not in frame.columns:
                 return None
             start, end = _frame_dates(frame)
@@ -1677,6 +2301,12 @@ class SECFundamentals:
             return None, None
         if not bool(getattr(strategy, "is_backtesting", False)):
             return value, None
+        traded = self._as_traded_prices(symbol)
+        if traded is not None:
+            ratio, reason = traded.ratio_on(context.as_of_date)
+            if ratio is None:
+                return None, reason
+            return value * ratio, None
         return self._as_traded_backtest_price(symbol, value, context, price_loader)
 
     def _as_traded_backtest_price(self, symbol, value, context: "_MetricContext", price_loader):
@@ -2080,6 +2710,7 @@ class _MetricContext:
         self.timeline = timeline
         self.as_of_date = datetime.fromtimestamp(as_ts, _NEW_YORK).date()
         self.as_ts = as_ts
+        self.symbol = ""
         self.price: float | None = None
         self.price_reason: str | None = None
         self.basis: _SplitBasis = _SplitBasis((), date.max)
@@ -2327,20 +2958,39 @@ class _MetricContext:
             return None, "current liabilities are not positive", None
         return assets["value"] / liabilities["value"], None, self._period_info(assets, liabilities)
 
+    def _debt_at(self, end: date):
+        """(long-term debt including the current portion when filed, source rows) for one balance sheet date."""
+        total = self._instant("debt_total", end)
+        if total is not None:
+            return total["value"], [total]
+        noncurrent = self._instant("debt_noncurrent", end)
+        if noncurrent is None:
+            return None, []
+        current = self._instant("debt_current", end)
+        return noncurrent["value"] + (current["value"] if current is not None else 0.0), [
+            row for row in (noncurrent, current) if row is not None
+        ]
+
     def _m_debt_to_equity(self):
         equity, reason = self._balance("equity", "stockholders' equity")
         if equity is None:
             return None, reason, None
         end = equity["end"]
-        total = self._instant("debt_total", end)
-        parts = [total] if total is not None else []
-        debt = total["value"] if total is not None else None
+        debt, parts = self._debt_at(end)
         if debt is None:
-            noncurrent = self._instant("debt_noncurrent", end)
-            current = self._instant("debt_current", end)
-            if noncurrent is not None:
-                debt = noncurrent["value"] + (current["value"] if current is not None else 0.0)
-                parts = [row for row in (noncurrent, current) if row is not None]
+            # Debt totals are often filed only in the annual report. Use the latest balance sheet
+            # date that has both debt and equity (never a debt figure against another date's equity).
+            earlier = sorted(
+                {row["end"] for row in self._periods("equity") if row["days"] is None and row["end"] < end},
+                reverse=True,
+            )
+            for candidate in earlier:
+                if self._stale(candidate):
+                    break
+                debt, parts = self._debt_at(candidate)
+                if debt is not None:
+                    equity = self._instant("equity", candidate)
+                    break
         if debt is None:
             return None, (
                 f"no long-term debt filed for the balance sheet dated {end.isoformat()} "
@@ -2350,8 +3000,167 @@ class _MetricContext:
             return None, "stockholders' equity is not positive", None
         return debt / equity["value"], None, self._period_info(equity, *parts)
 
+    def _shares(self):
+        """(share count row on the as_of share basis, reason when None).
+
+        The cover-page (or balance sheet) count when one is filed and current. Otherwise the
+        basic weighted average share count of the latest filed period (shortest period ending
+        last): companies with several share classes file no single total.
+        """
+        shares, reason, final = self._filed_share_count()
+        if shares is not None:
+            return shares, None
+        if final:
+            return None, reason
+        weighted = [row for row in self._periods("shares_weighted") if row["days"] is not None and row["value"] > 0]
+        record = SHARE_CLASS_UNITS.get(self.timeline.cik)
+        if record is not None or not weighted:
+            # No single count and no usable average (or the classes are not one for one, so an
+            # average counted in one class's units cannot be used): add up the per-class counts
+            # from the cover page of the latest report.
+            row, class_reason = self._shares_from_classes(record)
+            if row is not None:
+                rows, split_reason = self._on_as_of_basis("shares", [row])
+                return (rows[0], None) if rows is not None else (None, split_reason)
+            if record is not None or class_reason:
+                return None, class_reason or reason
+        if not weighted:
+            return None, reason
+        row = min(weighted, key=lambda item: (-item["end"].toordinal(), item["days"]))
+        if self._stale(row["end"]):
+            return None, reason
+        rows, split_reason = self._on_as_of_basis("shares_weighted", [row])
+        if rows is None:
+            return None, split_reason
+        return rows[0], None
+
+    def _filed_share_count(self):
+        """(latest usable filed share count on the as_of share basis, reason when None, final).
+
+        Filers sometimes report the cover-page count at the wrong scale (a thousand or a
+        million times too large or too small). A count is used only when it is within
+        ``_SHARE_COUNT_MAX_DISAGREEMENT`` times of another share count the company filed: the
+        typical value of the same fact in its earlier filings, or the weighted average of the
+        latest period. A count that disagrees with all of them is skipped and the next latest
+        filed count is tried. ``final`` is True when counts were filed but none could be
+        confirmed: the caller must not fall back to another source, because nothing says which
+        number is the wrong one.
+        """
+        label = "shares outstanding"
+        candidates = sorted(
+            (row for row in self._periods("shares") if row["days"] is None),
+            key=lambda row: (row["end"], row["available_at"] or ""),
+            reverse=True,
+        )
+        if not candidates:
+            return None, f"no {label} filed as of {self.as_of_date.isoformat()}", False
+        doubt = None
+        for index, row in enumerate(candidates[:8]):
+            if self._stale(row["end"]):
+                if index == 0:
+                    return None, (
+                        f"latest filed {label} is dated {row['end'].isoformat()}, more than 18 months before "
+                        f"{self.as_of_date.isoformat()}"
+                    ), False
+                break
+            rows, reason = self._on_as_of_basis("shares", [row])
+            if rows is None:
+                if index == 0:
+                    return None, reason, False
+                break
+            times = self._share_count_disagreement(rows[0], candidates[index + 1:])
+            if times is None:
+                return rows[0], None, False
+            doubt = doubt or (row, times)
+        row, times = doubt
+        return None, (
+            f"the share count filed for {row['end'].isoformat()} ({row['value']:,.0f}, {row['form']} filed "
+            f"{row['filed']}) is about {times:,.0f} times away from the company's other filed share counts, so "
+            "it looks filed at the wrong scale, and no other current filed count confirms a number"
+        ), True
+
+    def _share_count_disagreement(self, row: dict[str, Any], earlier: list[dict[str, Any]]) -> float | None:
+        """None when another filed share count confirms ``row``; otherwise how many times it is off.
+
+        ``row`` is already on the as_of share basis; every count it is compared with is
+        converted to the same basis first (so a real split between two filings is not read
+        as a disagreement). With nothing to compare against, the count is accepted.
+        """
+        witnesses: list[float] = []
+        # The typical value of the same fact in the company's earlier filings (about three
+        # years of them, so a run of two or three wrong filings does not outvote the rest).
+        priors: list[float] = []
+        for other in earlier:
+            if len(priors) >= 12:
+                break
+            if other["tag"] != row["tag"]:
+                continue
+            rows, _reason = self._on_as_of_basis("shares", [other])
+            if rows is not None and rows[0]["value"] > 0:
+                priors.append(rows[0]["value"])
+        if priors:
+            priors.sort()
+            witnesses.append(priors[(len(priors) - 1) // 2])
+        if SHARE_CLASS_UNITS.get(self.timeline.cik) is None:
+            weighted = [
+                item for item in self._periods("shares_weighted") if item["days"] is not None and item["value"] > 0
+            ]
+            if weighted:
+                latest = min(weighted, key=lambda item: (-item["end"].toordinal(), item["days"]))
+                rows, _reason = self._on_as_of_basis("shares_weighted", [latest])
+                if rows is not None and not self._stale(latest["end"]):
+                    witnesses.append(rows[0]["value"])
+        value = row["value"]
+        if not witnesses or not value > 0:
+            return None
+        off = [max(value / witness, witness / value) for witness in witnesses]
+        if min(off) < _SHARE_COUNT_MAX_DISAGREEMENT:
+            return None
+        return min(off)
+
+    def _shares_from_classes(self, record: dict[str, Any] | None):
+        """(whole-company share count row in the asked ticker's class, reason when None)."""
+        counts = self.owner._cover_share_counts(self.timeline, self.as_ts)
+        if counts is None:
+            return None, None
+        end = _to_date(counts.get("instant")) or _to_date(counts.get("filed"))
+        if end is None or self._stale(end):
+            return None, None
+        classes = {name: float(value) for name, value in counts["classes"].items() if float(value) > 0}
+        members = {name: value for name, value in classes.items() if name}
+        if not members:
+            total = classes.get("")
+        else:
+            units = (record or {}).get("units") or {}
+            asked_unit = 1.0
+            if record is not None:
+                valid_from = _to_date(record.get("valid_from"))
+                asked = (record.get("tickers") or {}).get(self.symbol)
+                if asked is None or asked not in units or (valid_from and self.as_of_date < valid_from):
+                    return None, (
+                        f"{self.symbol or 'this ticker'} is one of several share classes that are not one for one, "
+                        "and its class is not in LumiBot's share class records for this date"
+                    )
+                asked_unit = float(units[asked])
+            total = sum(value * float(units.get(name, 1.0)) for name, value in members.items()) / asked_unit
+        if not total:
+            return None, None
+        return {
+            "start": None,
+            "end": end,
+            "days": None,
+            "value": float(total),
+            "tag": "dei:EntityCommonStockSharesOutstanding (per share class, from the filing)",
+            "unit": "shares",
+            "accession_number": counts.get("accession_number"),
+            "form": counts.get("form"),
+            "filed": counts.get("filed"),
+            "available_at": counts.get("available_at"),
+            "share_classes": classes,
+        }, None
+
     def _m_shares_outstanding(self):
-        shares, reason = self._balance("shares", "shares outstanding")
+        shares, reason = self._shares()
         if shares is None:
             return None, reason, None
         return shares["value"], None, self._period_info(shares)
@@ -2360,7 +3169,7 @@ class _MetricContext:
         equity, reason = self._balance("equity", "stockholders' equity")
         if equity is None:
             return None, reason, None
-        shares, reason = self._balance("shares", "shares outstanding")
+        shares, reason = self._shares()
         if shares is None:
             return None, reason, None
         if shares["value"] <= 0:
@@ -2409,6 +3218,48 @@ class _MetricContext:
         if equity["value"] <= 0:
             return None, "stockholders' equity is not positive", None
         return market_cap / equity["value"], None, self._period_info(equity)
+
+
+def _cover_share_counts_from_xbrl(text: str) -> dict[str, Any]:
+    """``{"instant": date, "classes": {class member name: shares}}`` from a filing's XBRL data.
+
+    Reads only the cover-page fact ``EntityCommonStockSharesOutstanding`` and the share class
+    each value is filed under ("" when it is filed without a class). The latest dated value
+    per class wins.
+    """
+    import xml.etree.ElementTree as ElementTree
+
+    def local(name: str) -> str:
+        return name.rsplit("}", 1)[-1]
+
+    root = ElementTree.fromstring(text.encode("utf-8"))
+    contexts: dict[str, tuple[str, str]] = {}
+    facts: list[tuple[str, str]] = []
+    for element in root:
+        name = local(element.tag)
+        if name == "context":
+            members = [(m.text or "").strip() for m in element.iter() if local(m.tag) == "explicitMember"]
+            instant = next(((d.text or "").strip() for d in element.iter() if local(d.tag) == "instant"), "")
+            member = members[0].rsplit(":", 1)[-1] if len(members) == 1 else ("" if not members else None)
+            if member is not None:
+                contexts[str(element.get("id"))] = (instant, member)
+        elif name == "EntityCommonStockSharesOutstanding" and (element.text or "").strip():
+            facts.append((str(element.get("contextRef")), element.text.strip()))
+    best: dict[str, tuple[str, float]] = {}
+    for context_id, value in facts:
+        if context_id not in contexts:
+            continue
+        instant, member = contexts[context_id]
+        try:
+            number = float(value.replace(",", ""))
+        except ValueError:
+            continue
+        if member not in best or instant > best[member][0]:
+            best[member] = (instant, number)
+    return {
+        "instant": max((instant for instant, _ in best.values()), default=None),
+        "classes": {member: number for member, (_instant, number) in best.items()},
+    }
 
 
 def _ratio_text(ratio: float) -> str:
@@ -2470,6 +3321,8 @@ def _sec_split_events(timeline: "_CompanyTimeline") -> list[tuple[date, date, fl
         for row in series.rows:
             shares_by_filing[(row[_R_START], row[_R_END], row[_R_ACCN])] = row[_R_VAL]
     pairs: list[tuple[date, date, float, bool, float]] = []
+    pair_filings: list[tuple[Any, Any]] = []
+    refuted: list[tuple[date, date, float]] = []
     for tag in _SPLIT_DETECT_TAGS:
         for series in timeline.series.get(tag, {}).values():
             by_period: dict[tuple, list[tuple]] = {}
@@ -2492,10 +3345,27 @@ def _sec_split_events(timeline: "_CompanyTimeline") -> list[tuple[date, date, fl
                         except (TypeError, ValueError, ZeroDivisionError):
                             share_ratio = 0.0
                         if abs(share_ratio / ratio - 1) > 0.05:
-                            continue  # EPS moved but the share count did not: a restatement, not a split
+                            # EPS moved but the share count did not: a restatement, not a split.
+                            refuted.append((after, by, ratio))
+                            continue
                         confirmed = True
                     size = max(abs(float(earlier[_R_VAL])), abs(float(later[_R_VAL])))
                     pairs.append((after, by, ratio, confirmed, size))
+                    pair_filings.append((earlier[_R_ACCN], later[_R_ACCN]))
+    # One filing at the wrong scale (EPS a thousand times too large, shares a thousand times
+    # too small) differs from the filing before it by a factor and from the filing after it by
+    # the inverse. That is one bad filing, not a split followed by its exact reversal.
+    into = {(later, round(ratio, 6)) for (_earlier, later), (_a, _b, ratio, _c, _s) in zip(pair_filings, pairs)}
+    outliers = {
+        earlier
+        for (earlier, _later), (_a, _b, ratio, _c, _s) in zip(pair_filings, pairs)
+        if any(filing == earlier and abs(before * ratio - 1) <= 0.03 for filing, before in into)
+    }
+    if outliers:
+        pairs = [
+            pair for pair, (earlier, later) in zip(pairs, pair_filings)
+            if earlier not in outliers and later not in outliers
+        ]
     merged: list[list] = []
     for after, by, ratio, confirmed, size in sorted(pairs):
         for event in merged:
@@ -2507,10 +3377,20 @@ def _sec_split_events(timeline: "_CompanyTimeline") -> list[tuple[date, date, fl
                 break
         else:
             merged.append([after, by, ratio, confirmed, 1, size])
+    def restated(after: date, by: date, ratio: float) -> bool:
+        # A restatement (for example a new accounting rule) moves the EPS of several periods by
+        # the same factor in the same filings. When the share count filed with one of those
+        # periods did not move, the others are the same restatement, not a split, even where
+        # no share count was filed to compare.
+        return any(
+            abs(other / ratio - 1) <= 0.03 and after < other_by and other_after < by
+            for other_after, other_by, other in refuted
+        )
+
     events = [
         (after, by, ratio)
         for after, by, ratio, confirmed, count, size in merged
-        if confirmed or (count >= 2 and size >= 0.25) or size >= 1.0
+        if confirmed or (((count >= 2 and size >= 0.25) or size >= 1.0) and not restated(after, by, ratio))
     ]
     timeline.memo["split_events"] = events
     return events
@@ -2666,6 +3546,85 @@ class _SplitBasis:
                 if unchecked_from < day <= end:
                     factor *= value
         return factor, None
+
+
+class _AsTradedPrices:
+    """Per day, how a price source's backtest prices relate to the prices actually traded.
+
+    ``ratios[i]`` is ``as_traded_close / close`` on ``days[i]``. Multiplying any backtest
+    price of that day by it gives the price traded that day, whatever the source adjusted for
+    (splits, dividends or both). The ratio only changes on the day a later corporate action
+    takes effect, so it says nothing about where the price goes next.
+    """
+
+    # A day's ratio is used for at most this many calendar days after it (weekends, holidays,
+    # a halt). Beyond that the price is treated as unknown rather than carried forward.
+    MAX_GAP_DAYS = 10
+
+    def __init__(self, days: list[date], ratios: list[float]):
+        self.days = days
+        self.ratios = ratios
+        self._jumps: list[tuple[date, float]] | None = None
+
+    @classmethod
+    def from_frame(cls, frame) -> "_AsTradedPrices":
+        days: list[date] = []
+        ratios: list[float] = []
+        try:
+            index = frame.index
+            if getattr(index, "tz", None) is not None:
+                index = index.tz_convert(_NEW_YORK)
+            closes = frame["close"].tolist()
+            traded = frame["as_traded_close"].tolist()
+            stamps = list(index)
+        except Exception:
+            return cls(days, ratios)
+        for stamp, close, as_traded in zip(stamps, closes, traded):
+            try:
+                close, as_traded = float(close), float(as_traded)
+            except (TypeError, ValueError):
+                continue
+            if not close > 0 or not as_traded > 0:  # also drops NaN
+                continue
+            day = stamp.date() if hasattr(stamp, "date") else _to_date(stamp)
+            if day is None or (days and day <= days[-1]):
+                continue
+            days.append(day)
+            ratios.append(as_traded / close)
+        return cls(days, ratios)
+
+    def ratio_on(self, day: date) -> tuple[float | None, str | None]:
+        position = bisect_right(self.days, day) - 1
+        if position < 0 or (day - self.days[position]).days > self.MAX_GAP_DAYS:
+            return None, (
+                f"the backtest price data has no as-traded close on or shortly before {day.isoformat()}, so its "
+                "adjusted price cannot be turned into the price traded that day"
+            )
+        return self.ratios[position], None
+
+    def split_events(self, sec_events=()) -> list[tuple[date, float]]:
+        """``(day, ratio)`` for each day the ratio jumps by a split-like factor (4.0 = 4-for-1).
+
+        A dividend moves the ratio by the dividend yield, far below any split. Small split
+        ratios (under 3-for-2) are only counted when SEC filings show a split of that ratio
+        around that day, so an unusually large special dividend is not read as a split.
+        """
+        if self._jumps is None:
+            jumps: list[tuple[date, float]] = []
+            for position in range(1, len(self.days)):
+                jump = self.ratios[position - 1] / self.ratios[position]
+                if 0.84 < jump < 1.19:
+                    continue
+                ratio = _split_like_ratio(jump * 1000.0, 1000.0)
+                if ratio is not None:
+                    jumps.append((self.days[position], ratio))
+            self._jumps = jumps
+        return [
+            (day, ratio)
+            for day, ratio in self._jumps
+            if max(ratio, 1.0 / ratio) >= 1.45
+            or any(after < day <= by and abs(ratio / other - 1) <= 0.03 for after, by, other in sec_events)
+        ]
 
 
 def _to_date(value: Any) -> date | None:

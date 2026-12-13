@@ -1,12 +1,16 @@
+:seo_title: LumiBot Environment Variables: Backtesting, Brokers & AI Agents
+
 .. _environment_variables:
 
 Environment Variables
 =====================
 
 .. meta::
-   :description: LumiBot supports configuring many behaviors via environment variables. This page documents the variables most commonly used for backtesting, ThetaData.
+   :description: Reference for LumiBot environment variables covering backtesting data sources, broker credentials, AI agent profiles, dotenv discovery, and remote caching.
 
-LumiBot supports configuring many behaviors via environment variables. This page documents the variables most commonly used for **backtesting**, **ThetaData**, and **remote caching**.
+LumiBot supports configuring many behaviors via environment variables. This page documents the variables most commonly used for **backtesting**, **broker credentials**, **AI agent profiles**, and **remote caching**.
+
+.. include:: _snippets/botspot_mcp_callout.rst
 
 .. important::
 
@@ -41,6 +45,38 @@ LUMIBOT_DISABLE_DOTENV
   - When dotenv loading is enabled, LumiBot looks upward from the running script directory for the nearest ``.env`` file. If none is found there, it also checks upward from the current working directory.
   - LumiBot no longer recursively scans every nested directory under the start path. This reduces startup latency and lowers the chance of loading an unrelated nested repo's ``.env`` file.
   - In production/BotManager/BotSpot runs, prefer injected environment variables and set ``LUMIBOT_DISABLE_DOTENV=1`` so local files cannot override runtime secrets.
+
+LUMIBOT_PREWARM_REPORT_IMPORTS
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: When a backtest that writes a tearsheet starts, import the report libraries (QuantStats, scipy, matplotlib) in a background thread so the end-of-run report does not wait for them.
+- Values: ``0``, ``false``, ``no`` or ``off`` turn it off; anything else (or unset) keeps it on.
+- Default: on.
+- Notes: The same modules are imported either way, so report numbers are unchanged.
+
+LUMIBOT_BENCHMARK_WAIT_SECONDS
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: How long the end of a backtest waits for the benchmark comparison line (for example ``SPY``) before giving up on it.
+- Values: a positive number of seconds. Anything else uses the default.
+- Default: ``120``.
+- Notes: The strategy's results are complete before the benchmark is read. A slow, failing or empty benchmark never fails or holds the backtest: the comparison line is left empty, the log says why, and the results carry ``benchmark_unavailable`` with the benchmark name and the reason.
+
+LUMIBOT_PREFETCH_RISK_FREE_RATE
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: When a backtest without an explicit ``risk_free_rate`` starts, download the 13-week Treasury rate series (``^IRX``) it will need for its statistics in a background thread, instead of after the simulation ends.
+- Values: ``0``, ``false``, ``no`` or ``off`` turn it off; anything else (or unset) keeps it on.
+- Default: on.
+- Notes: The rate lookup waits for that download and then reads the cached series exactly as before, so the value is the same.
+
+LUMIBOT_REPORT_DRAWDOWN_CACHE
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: While one tearsheet is built, compute each QuantStats drawdown table and period aggregation once per distinct input instead of once per request (13 and 30 requests per report before).
+- Values: ``0``, ``false``, ``no`` or ``off`` turn it off; anything else (or unset) keeps it on.
+- Default: on.
+- Notes: The cache key is the exact series (dates, values, type, name) and every caller gets its own copy, so report numbers are unchanged. The cache lives only for one report.
 
 LUMIBOT_DISABLE_DOTENV_LOCAL
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -176,6 +212,7 @@ Supported values
   - JSON mapping (multi-provider routing by asset type), e.g. ``{"default":"thetadata","stock":"thetadata","option":"thetadata","index":"thetadata","future":"ibkr","crypto":"ibkr"}``
 
     - Provider values are case/whitespace/_/- insensitive.
+    - A map whose ``default`` is ``alpaca`` (for example ``{"default":"alpaca","index":"ibkr"}``) keeps Alpaca as the backtest engine, option chains and option prices included, and reads only the other listed asset types from their provider. See the Alpaca Backtesting page.
     - Supported values include ``thetadata``, ``ibkr``, ``polygon``, ``alpaca``, ``ccxt``, and ``polymarket``.
     - For CCXT backtesting, you may use ``ccxt`` (auto-select exchange from existing env/credentials) **or** specify a supported CCXT backtesting exchange id directly. Documented backtesting examples are ``kraken``, ``binance``, ``kucoin``, ``bitmex``, ``bybit``, and ``okx``.
     - Routing keys are the canonical asset types (``future``, ``cont_future``, ``crypto``, etc.). Common plural aliases like ``futures``/``cont_futures`` are accepted.
@@ -210,6 +247,22 @@ Live scheduled execution (BotSpot/BotManager)
 - ``LUMIBOT_SCHEDULED_STATE_BACKEND``: external state backend prepared by BotManager: ``s3``, ``dynamodb``, or ``none``. ``none`` disables scheduled ``self.vars`` file load/save.
 - ``LUMIBOT_SCHEDULED_STATE_FILE``: local JSON file managed by BotManager/bootstrap code to restore and persist ``self.vars`` for one scheduled live run. State is restored before scheduled lifecycle hooks.
 
+Live speed summary
+------------------
+
+- ``LUMIBOT_SPEED_SUMMARY_SECONDS``: how often a live strategy logs one ``[SpeedSummary]`` line (default ``60``; ``0`` turns it off). The line is JSON with iterations (count and seconds per iteration: median, 95th percentile, max), broker requests per minute by kind with seconds spent waiting for the request budget (Schwab), and order timings in milliseconds: submit to broker answer, submit to fill seen, fill seen to the fill callback, callback running time, and fill seen to the next order submitted. Backtests never log it. See :doc:`brokers.schwab`.
+
+Schwab live request savings
+---------------------------
+
+- ``LUMIBOT_IDLE_SYNC_MAX_AGE``: oldest order-list and account read (seconds) that may be reused while nothing can change at the broker (default ``30``; ``0`` always reads). The safety rules are in :doc:`brokers.schwab`.
+- ``LUMIBOT_QUOTE_MAX_AGE``: seconds a live Schwab quote is served from memory (default ``1``; ``0`` turns the quote cache and prefetch off).
+- ``LUMIBOT_QUOTE_PREFETCH_ITERATIONS``: quotes asked for in this many recent iterations are fetched together at the start of each iteration (default ``2``).
+- ``LUMIBOT_QUOTE_PREFETCH_BATCH``: symbols per prefetch request (default ``250``, at most ``500``).
+- ``LUMIBOT_QUOTE_PREFETCH_WORKERS``: prefetch requests sent at the same time when there is more than one (default ``2``; all inside the request budget).
+- ``LUMIBOT_CHAINS_CACHE_SECONDS``: seconds a live Schwab option chain is kept (default ``900``; ``0`` fetches every call).
+- ``SCHWAB_REQUEST_BURST_SECONDS``: how many seconds worth of requests may go out at once (default ``6``). The per-minute setting holds over any 60 seconds.
+
 BotSpot managed research
 ------------------------
 
@@ -220,8 +273,17 @@ BotSpot managed research
 - The URL and token enable automatic attachment. The renewal URL is optional for an external static key and required only when the hosted capability needs automatic renewal.
 - Missing or incomplete configuration preserves ordinary LumiBot strategy and agent behavior and emits one deduplicated capability notice. The "not connected" notice appears at most once per process and never in CI.
 - ``LUMIBOT_NO_BOTSPOT_HINT``: set to ``1`` to hide the "BotSpot research is not connected" notice. ``DO_NOT_TRACK=1`` also hides it.
-- ``LUMIBOT_HIDE_BOTSPOT_TIP``: set to ``1`` to hide the one-time "BotSpot MCP is not connected" tip that LumiBot logs when a backtest or live run starts without a BotSpot connection. The tip is also hidden in CI, with ``LUMIBOT_NO_BOTSPOT_HINT=1`` or ``DO_NOT_TRACK=1``, and when ``BOTSPOT_RESEARCH_MCP_TOKEN``, ``BOTSPOT_RESEARCH_MCP_RENEW_URL`` or ``BOTSPOT_API_KEY`` is set.
+- ``LUMIBOT_HIDE_BOTSPOT_TIP``: set to ``1`` to hide the one-time "BotSpot tip" lines that LumiBot logs (at INFO) when a backtest or live run starts. The tip says what the free BotSpot MCP is, what it gives your AI apps and strategy agents, and how to connect it (``lumibot connect botspot`` or the MCP server ``https://mcp.botspot.trade/mcp``). On a run hosted on BotSpot it explains how to reach the strategy from Claude, ChatGPT, Cursor or Codex instead. The same switch hides the other one-time "BotSpot tip" lines: after a backtest finishes, when ``LUMIWEALTH_API_KEY`` is not set on a live run, when no broker is configured, when a live or paper bot starts or crashes on your computer, and on data-source and Polygon rate-limit messages. It also hides the one-line BotSpot footer on locally generated tearsheet HTML files. The tip is also hidden in CI, with ``LUMIBOT_NO_BOTSPOT_HINT=1`` or ``DO_NOT_TRACK=1``, and, outside BotSpot, when ``BOTSPOT_RESEARCH_MCP_TOKEN``, ``BOTSPOT_RESEARCH_MCP_RENEW_URL`` or ``BOTSPOT_API_KEY`` is set.
 - ``lumibot connect botspot`` checks a Research key with BotSpot and writes the URL and token to ``.env``. See :doc:`cli`.
+
+Live order approval (optional)
+------------------------------
+
+- ``LUMIBOT_TRADE_APPROVAL_MODE``: controls live order approval before broker submission (default ``auto`` = zero change). Set to ``require_approval`` to route live ``Strategy.submit_order`` / ``Strategy.submit_orders`` calls through an external approval callback. Strictly live-only; never triggered in backtesting. See :doc:`live_order_approval`.
+- ``LUMIBOT_TRADE_APPROVAL_URL``: HTTPS endpoint that stages proposed live orders and returns approval status when ``LUMIBOT_TRADE_APPROVAL_MODE=require_approval``.
+- ``LUMIBOT_TRADE_APPROVAL_TOKEN``: optional bearer token sent in the ``Authorization`` header to ``LUMIBOT_TRADE_APPROVAL_URL``.
+- ``LUMIBOT_TRADE_APPROVAL_API_KEY``: optional ``x-api-key`` header sent when no bearer token is configured.
+- ``LUMIBOT_TRADE_APPROVAL_POLL_TIMEOUT_SECONDS``: bounded maximum seconds to poll for approval before returning an ``awaiting_approval`` order status (default ``600``; ``0`` stages and returns immediately).
 
 ``GITHUB_TOKEN`` is used only in tagged release CI with repository ``actions: read`` permission to restore compatible agent-eval freshness evidence. The source workflow commit must be an ancestor of the exact tagged candidate. If no trustworthy artifact is available, stale cases run normally. Never log or commit token values.
 
@@ -338,6 +400,14 @@ DATADOWNLOADER_REQUEST_CLASS
 - Values: any short string, for example ``DATADOWNLOADER_REQUEST_CLASS=batch``. Surrounding whitespace is trimmed. The downloader decides what, if anything, each value means.
 - Default: unset. Nothing extra is sent and the submit body is unchanged.
 - Limits: this is a label only. It does not change what data is requested, cache keys or results. A downloader that does not know the field ignores it.
+
+LUMIBOT_QUEUE_STALL_SECONDS
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: Stops a Data Downloader request that is stuck. When a queued request has not started and its queue position has not moved for this many seconds, LumiBot stops waiting and raises ``DownloaderQueueStalled`` with a plain reason (minutes waited, queue position, request path) instead of waiting through its attempt timeout and resubmitting.
+- Values: seconds, for example ``LUMIBOT_QUEUE_STALL_SECONDS=600``. ``0`` turns the check off.
+- Default: ``480`` (8 minutes).
+- Limits: a queue that is moving (position going down), a request that has started, and a provider rate-limit wait never count as stuck.
 
 ThetaData option-chain building (performance)
 ---------------------------------------------
@@ -843,7 +913,7 @@ IBKR_HISTORY_SOURCE
 
 - Purpose: Select which IBKR Client Portal history source to use for OHLC bars in IBKR REST backtests.
 - Values: ``Trades`` / ``Midpoint`` / ``Bid_Ask`` (case-insensitive; hyphen/underscore variants accepted).
-- Default: ``Trades``.
+- Default: ``Trades`` for stocks and futures; ``Midpoint`` for indexes, listed options and forex/spot metals (for example ``XAU/USD``), because IBKR publishes no reliable trade bars for those. Setting this variable applies to options and forex too; indexes always use ``Midpoint``.
 
 IBKR_FUTURES_EXCHANGE
 ^^^^^^^^^^^^^^^^^^^^^
@@ -899,6 +969,41 @@ SCHWAB_CANCEL_DIAGNOSTICS
 - Purpose: Re-enable the post-cancel direct order read used for Schwab cancel incident diagnostics.
 - Values: ``true``/``false`` (or ``1``/``0``).
 - Default: disabled. The diagnostic read doubles the round trips on every cancel; enable it only while investigating a cancel issue.
+
+SCHWAB_ORDER_POLL_SECONDS
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: How often a Schwab bot checks its own working orders while it cannot have the order stream, for example when another bot or app uses the same Schwab login (Schwab allows one stream per login).
+- Values: seconds; values under ``1`` are raised to ``1``.
+- Default: ``2``. Each check reads only this bot's working orders, so an idle bot sends no requests.
+
+SCHWAB_REQUESTS_PER_MINUTE
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: Per-minute request budget this process may spend on the Schwab API (broker and data source together).
+- Values: number; ``0`` disables pacing.
+- Default: ``100``. When several bots share one Schwab developer app, give each a share of the app's limit.
+
+SCHWAB_ORDER_RESERVED_REQUESTS_PER_MINUTE
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: Part of the Schwab budget only order traffic (sends, replaces, cancels, order reads) may use, so market-data polling cannot starve orders.
+- Values: number, at most ``SCHWAB_REQUESTS_PER_MINUTE``.
+- Default: ``20``.
+
+SCHWAB_MARKET_DATA_MAX_WAIT_SECONDS
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: How long a Schwab market-data request waits for budget before failing with ``RateLimitedError``.
+- Values: seconds.
+- Default: ``2``.
+
+SCHWAB_ACCOUNT_SNAPSHOT_SECONDS
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: How long one Schwab account answer (cash, portfolio value and positions) is reused within a trading iteration, so balances and positions cost one request instead of two or three. Any order or fill event, submit or cancel drops it at once.
+- Values: seconds; ``0`` turns reuse off.
+- Default: ``1.0``.
 
 Tradovate broker
 ----------------
@@ -1179,6 +1284,14 @@ LUMIBOT_AI_GATEWAY_URL and LUMIBOT_AI_GATEWAY_TOKEN
 - Supported managed providers are Gemini, OpenAI, Anthropic, and xAI. Other providers continue to require their normal provider key.
 - Any configured provider key below takes precedence for that provider.
 
+LUMIBOT_MODEL_ALIASES
+^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: Override or add AI model family aliases such as ``"gemini-pro"``, ``"claude-opus"`` or ``"gpt"``.
+- Values: A JSON object of alias to exact model id, e.g. ``{"claude-opus": "anthropic/claude-opus-6-0"}``.
+- Default: unset; the built-in alias table is used. See :doc:`agents_models`.
+- Overrides win over the built-in table. A malformed value raises an error instead of being ignored.
+
 GEMINI_API_KEY
 ^^^^^^^^^^^^^^
 
@@ -1228,6 +1341,13 @@ LUMIBOT_SEC_CACHE_DIR
 
 - Purpose: Override local SEC fundamentals and filing cache.
 - Default: ``~/.lumibot/cache/sec``.
+
+LUMIBOT_SEC_METRICS_HISTORY
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Purpose: Read stored daily fundamentals tables in backtests (see the fundamentals page).
+- Values: ``1`` (on) or ``0`` (off; compute every value from SEC files and the strategy's prices).
+- Default: ``1``. Off is for emergencies only.
 
 FRED_API_KEY
 ^^^^^^^^^^^^
@@ -1400,3 +1520,24 @@ See :doc:`brokers.metamask` for native setup and qualification limits.
 agent-scoped service token is not a provider access token. Constructor settings
 ``CHAIN_RPC_URLS``, ``GAS_LIMITS`` and explicit legacy-session migration are
 covered in the broker guide. Keep credentials in your own secret manager.
+
+
+Webull OpenAPI
+--------------
+
+``WEBULL_APP_KEY`` and ``WEBULL_APP_SECRET``
+   Individual OpenAPI credentials supplied by the account operator.
+
+``WEBULL_ACCOUNT_ID``
+   Explicit product account ID for trading. Reads through the independent
+   Webull data source do not require this setting.
+
+``WEBULL_PAPER``
+   Select PaperTrade with ``true`` (the default) or the production service
+   with ``false``.
+
+``WEBULL_TOKEN_DIR``
+   Optional SDK token directory if your application requires Webull's
+   additional verification flow. Use an operator-owned private directory.
+
+See :doc:`brokers.webull` for the setup steps and qualification limits.

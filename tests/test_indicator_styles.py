@@ -261,3 +261,76 @@ class TestExampleIndicators:
         full = cls().compute(frame)
         for output_id, values in full.items():
             assert [row[output_id] for row in rows] == values
+
+
+def test_fill_may_shade_between_a_price_source_and_an_output():
+    """Pine fills between price and a plot (Supertrend shading). A price name is a valid side."""
+    from lumibot.indicators import Indicator, OutputSpec
+
+    class PriceFill(Indicator):
+        key = "test_price_fill"
+        title = "Price fill"
+        overlay = True
+        outputs = [
+            OutputSpec("trend", "Trend", "line"),
+            OutputSpec("shade", "Shade", "fill", "#4CAF501A", between=("ohlc4", "trend")),
+        ]
+
+    PriceFill.check_outputs()
+
+    class BadFill(PriceFill):
+        key = "test_bad_fill"
+        outputs = [OutputSpec("trend", "Trend", "line"), OutputSpec("shade", "Shade", "fill", between=("nope", "trend"))]
+
+    import pytest
+
+    with pytest.raises(ValueError):
+        BadFill.check_outputs()
+
+
+def test_builtin_supertrend_shades_green_and_red_like_tradingview():
+    from lumibot.indicators.builtin import SupertrendIndicator
+
+    specs = {spec.id: spec for spec in SupertrendIndicator.outputs}
+    assert specs["mid"].display == "none"
+    assert specs["up_fill"].kind == "fill" and specs["up_fill"].between == ("mid", "uptrend")
+    assert specs["down_fill"].kind == "fill" and specs["down_fill"].between == ("mid", "downtrend")
+    SupertrendIndicator.check_outputs()
+
+
+class TestArrowOutput:
+    """Pine ``plotarrow``: up arrow below the bar for a positive value, down arrow above for a
+    negative one, length scaled by the size of the value between min_height and max_height pixels."""
+
+    def test_arrow_is_an_output_kind_with_pine_default_heights(self):
+        assert "arrow" in OUTPUT_KINDS
+        described = OutputSpec("a", "A", "arrow").describe()
+        assert described["kind"] == "arrow"
+        assert described["min_height"] == 5 and described["max_height"] == 100
+        assert described["palette"] == []
+
+    def test_every_output_describes_heights(self):
+        described = OutputSpec("x", "X").describe()
+        assert described["min_height"] == 5 and described["max_height"] == 100
+
+    def test_up_and_down_colors_are_a_two_color_palette(self):
+        described = OutputSpec("a", "A", "arrow", palette=("#00AA00", "#AA0000"), min_height=8,
+                               max_height=60).describe()
+        assert described["palette"] == ["#00AA00", "#AA0000"]
+        assert described["min_height"] == 8 and described["max_height"] == 60
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"palette": ("#00AA00",)},
+            {"palette": ("#00AA00", "#AA0000", "#0000AA")},
+            {"min_height": 0},
+            {"max_height": 1001},
+            {"min_height": 50, "max_height": 10},
+            {"min_height": 5.5},
+            {"max_height": True},
+        ],
+    )
+    def test_bad_arrow_options_are_rejected(self, bad):
+        with pytest.raises(ValueError):
+            OutputSpec("a", "A", "arrow", **bad)

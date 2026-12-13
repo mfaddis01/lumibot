@@ -234,6 +234,25 @@ seven days and repaired in bounded 2000-hour pages under a five-minute
 per-series deadline. These checks never turn partial data into a backtest
 exception, and complete warm caches do not call the downloader.
 
+Dated futures intraday bars (1, 5, 15 and 30 minute series, each cached under its
+own bar size) are checked the same way. A hole is a stretch of at least two hours
+with the exchange open and no bar between two cached bars. Gaps are measured in
+bars of the series: a 5 minute bar is labelled by its start, so the last bar
+before the 17:00 ET close starts at 16:55 and nothing is missing until the
+reopening. The daily maintenance break, weekends and exchange holiday halts are
+closures and are never requested. A real hole is requested once per open stretch.
+When the provider answers a hole with no bars at all, the cache keeps a dated
+note (never a price) so later backtests do not ask again until the note expires
+after 24 hours; a failed request writes nothing and is retried by the next
+backtest. A backtest whose window is fully cached therefore starts without any
+provider request, whatever the bar size:
+
+.. code-block:: python
+
+    # Served from the cached 5 minute series; weekends and holidays cost nothing.
+    bars = self.get_historical_prices(asset, 300, "5 minutes")
+    trend = self.indicators.supertrend(asset, length=10, multiplier=3.0, timestep="5 minutes")
+
 History health is classified as ``complete``, ``partial``,
 ``confirmed_no_data``, or ``transient_failure``. Only confirmed absence may
 create a durable no-data marker. That marker includes a reason and retry
@@ -254,6 +273,36 @@ no valuation price, or a decision required an unavailable delayed-feed tail.
 Consumers must not present such a run as a valid completed result. A fully
 supplied strategy that legitimately chooses no trades remains valid.
 
+A lookback longer than a symbol's history is not missing data. When the provider
+was asked for the earlier window, returned nothing before the first bar, and
+there is no hole inside the bars it did return (for example a lookback of 200
+daily bars on a symbol listed 60 sessions ago), the run stays valid. The strategy
+receives the bars that exist, so it cannot signal on the longer lookback until
+enough bars exist, and ``data_health`` lists the series under ``history_starts``
+with ``first_available`` ("History for X starts on DATE"). A failed request,
+a hole inside the returned bars, or no request for the earlier window still
+fails the run.
+
+**One asset without any bars on a date does not fail a multi-asset backtest.**
+A ranking strategy over many symbols often asks for a name before it was listed
+(for example a 2020 backtest that includes a company listed in September 2020),
+after it was delisted, or under a symbol the provider does not know. On those
+dates the strategy gets no bars for that asset (``None`` or an empty result), so
+it cannot trade it; no price is invented and nothing is forward filled. LumiBot
+logs one WARNING naming the asset and the first date, and ``data_health`` lists
+it under ``skipped_assets`` with ``first_date``, ``last_date``, ``occurrences``
+and ``reason``. The run still fails when no asset had any data at all (for
+example the strategy's only symbol is wrong), and a temporary download failure
+(such as a rate limit) still fails it, because then the data exists.
+
+Daily requests never ask the provider for bars after the current time, and a
+window with no finished session is not requested at all. A daily window that
+lies wholly before the first bar the cache holds, ended at least 7 days ago and
+came back empty (usually the days before a listing) is remembered in the shared
+cache for 7 days, so later backtests do not wait in the download queue for the
+same empty answer. Recent windows are never remembered, so a bar published later
+is always picked up.
+
 Conid lookups also maintain cache files under ``LUMIBOT_CACHE_FOLDER/ibkr``:
 
 - ``conids.json`` stores successful conid resolutions.
@@ -273,6 +322,8 @@ To use multiple providers in a single backtest (example: ThetaData for options/s
    export BACKTESTING_DATA_SOURCE='{"default":"thetadata","stock":"thetadata","option":"thetadata","index":"thetadata","future":"ibkr","cont_future":"ibkr","crypto":"ibkr","crypto_future":"ibkr"}'
 
 Routing values are case/whitespace/_/- insensitive. For crypto, you may also route to documented CCXT backtesting paths by using either ``"ccxt"`` (auto-select exchange) or a supported CCXT backtesting exchange id directly (for example: ``"kraken"`` or ``"binance"``).
+
+Option lookups follow the ``"option"`` route (or ``"default"`` when no option route is set): option chains (``get_chains()``), quotes and prices all come from that one provider. Chains are available from ``thetadata``, ``alpaca`` and ``polygon``; routing options to a provider without option chains raises a clear error naming that provider instead of silently using another one.
 
 Crypto futures and perpetuals
 -----------------------------
@@ -372,3 +423,27 @@ How do I choose the futures exchange?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 LumiBot tries to find it automatically, preferring USD and US venues. If the result is unclear, pass ``exchange=...`` to ``get_historical_prices()``, ``get_last_price()`` or ``get_quote()``. ``IBKR_FUTURES_EXCHANGE`` (default ``CME``) is used when automatic routing fails.
+
+
+5, 10, 15 and 30-minute stock bars from loaded minute bars
+----------------------------------------------------------
+
+In a routed backtest that uses this route for stocks and ETFs, a request for 5, 10, 15 or
+30-minute bars is answered from the 1-minute bars the run has already loaded, instead of
+downloading a second series, when the answer is identical: every requested bar, and the bar
+right before the oldest one, is a finished bar of today's regular session (09:30 to 16:00
+New York), and every minute in them traded.
+
+.. code-block:: python
+
+    # At 10:30 with minute bars loaded: 10:15, 10:20 and 10:25, no extra download.
+    bars = self.get_historical_prices("SPY", 3, "5 minutes")
+
+Limits:
+
+- A request that reaches before the open (for example 20 five-minute bars at 10:00), includes
+  the first bar of the day, or comes after the close downloads the provider series as before,
+  because pre-market and after-hours bars are not equal to bars rebuilt from minutes. Once
+  downloaded, that series is always used.
+- Stocks and ETFs only. Futures, options, crypto, hourly and daily bars are unchanged.
+- On by default. ``BACKTESTING_INTRADAY_BARS_FROM_MINUTES=false`` turns it off.

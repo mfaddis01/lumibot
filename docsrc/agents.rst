@@ -23,6 +23,66 @@ Compare prerequisites and evidence in :doc:`agents_examples` before choosing a
 strategy. Start with regular stocks or ETFs; leveraged instruments and short-dated
 options are advanced examples.
 
+Two Kinds of AI in LumiBot: Regular LLM Agents vs. Fast Decision AIs (and Hybrid)
+---------------------------------------------------------------------------------
+
+LumiBot gives you two complementary AI engines inside the same ``Strategy`` class,
+and you can combine them into a **Hybrid** workflow:
+
+1. **Regular LLM Agents (``self.agents.create()`` / ``.run()``):** Full multi-turn
+   agents that call tools, read SEC filings, browse the web, check option chains,
+   reason step by step, and place broker orders autonomously.
+2. **Fast Decision AIs (``self.agents.decide()``):** Single-pass decision models
+   (Google ``google/gemini-decision-1`` or OpenAI ``openai/gpt-6-luna``) that
+   evaluate evidence Python already gathered and return typed ``choice``,
+   ``predicate`` probability, and ``score`` answers in milliseconds with zero
+   output tokens.
+3. **Hybrid (Decision Gate + Full Agent Team):** Python pre-filters quiet bars,
+   ``self.agents.decide()`` screens candidate bars in milliseconds, and only
+   high-conviction alerts wake ``self.agents["analyst"].run()`` and
+   ``self.agents["trader"].run()``.
+
+.. list-table:: Comparing Regular LLM Agents, Fast Decision AIs, and Hybrid bots
+   :header-rows: 1
+   :widths: 16 28 28 28
+
+   * - Dimension
+     - Regular LLM Agents (``create()`` / ``run()``)
+     - Fast Decision AIs (``decide()``)
+     - Hybrid (``decide()`` Gate + ``run()`` Team)
+   * - Execution shape
+     - Multi-turn reasoning loop with 90+ built-in, custom, and MCP tools
+     - Single forward pass over Python-gathered evidence (text, JSON, images)
+     - Tier 1 Python filter -> Tier 2 ``decide()`` gate -> Tier 3 ``run()`` team on alerts
+   * - Typical latency
+     - Seconds to tens of seconds per turn
+     - Sub-second (e.g. ~465 ms on ``google/gemini-decision-1``)
+     - Sub-second on most bars; multi-second only when escalated
+   * - Output tokens
+     - Full reasoning + tool calls + narrative summary
+     - **Zero output tokens** (typed probabilities, choices, scores)
+     - Zero output tokens on quiet/skipped bars; full output only on wakeups
+   * - Cost profile
+     - Higher per decision (multi-turn context + output tokens)
+     - Ultra-low (e.g. ~$0.10/1M input tokens, $0.00 output on Gemini Decisions; $0 local via ``chatgpt/gpt-6-luna``)
+     - Lowest cost for deep research bots (skips 80%+ of noise bars)
+   * - Best use cases
+     - Open-ended stock discovery, SEC/FRED/web research, debate teams, discretionary multi-leg options
+     - Intraday momentum, futures/crypto scalping, options credit-spread gating, headline catalyst triage, chart scoring
+     - Regime-shift monitors, event-driven research teams, high-frequency screening with deep execution review
+   * - Backtest speed
+     - Best on daily, weekly, or event-driven schedules
+     - 10x to 50x faster with Python setup pre-filters + sub-millisecond ``AgentReplayCache``
+     - Fast across multi-month windows because deep agents wake only on high-conviction setups
+   * - Order ownership
+     - Trading agent places and reconciles orders via built-in order tools
+     - Strictly read-only: deterministic Python owns sizing, stops, and ``self.submit_order()``
+     - Trading agent owns execution when woken; Python owns hard risk guardrails
+
+Start with :doc:`agents_decisions` for the full Fast Decision AI guide and
+speed best practices, or browse runnable strategies for all three styles in
+:doc:`agents_examples`.
+
 Run a hosted example
 --------------------
 
@@ -39,6 +99,8 @@ integrations, maintenance, developer tutorials, and strategic collaboration.
    :maxdepth: 1
 
    agents_flows
+   agents_models
+   agents_decisions
    agents_chatgpt
    agents_builtin_tools
    agents_browser_tools
@@ -220,10 +282,12 @@ If you have a compatible MCP server, you can connect it by URL. This is useful f
     MCPServer(
         name="my-data-server",
         url="https://my-mcp-server.example.com/mcp",
+        transport="streamable_http",
+        exposed_tools=["get_quote"],
         timeout_seconds=120,
     )
 
-Any MCP server that speaks the Model Context Protocol over HTTP or Streamable HTTP works with LumiBot. There are over 20,000 MCP servers available today covering news, economic data, filings, social sentiment, and more.
+For a Streamable HTTP server, use ``transport="streamable_http"`` as shown. For a server that accepts direct JSON-RPC POST requests without an MCP session, omit ``transport`` to use the default ``"http"``. Replace the URL with your endpoint and list at least one tool it offers in ``exposed_tools``.
 
 Built-in Tools
 --------------
@@ -232,13 +296,76 @@ LumiBot includes a full set of built-in trading tools that are available to ever
 
 The built-in tools cover everything a trading agent needs:
 
-- **Account:** ``account.positions``, ``account.portfolio`` -- current holdings and portfolio state
-- **Market data:** ``market.quote``, ``market.quotes``, ``market.last_price``, ``market.load_history_table`` -- current quotes, price fallbacks and historical bars
-- **DuckDB:** ``duckdb.query`` -- SQL queries over time-series data loaded into DuckDB tables
-- **Orders:** ``orders.submit``, ``orders.submit_orders``, ``orders.cancel``, ``orders.modify``, ``orders.open_orders`` -- individual orders, explicit baskets and order management
-- **Documentation:** ``docs.search`` -- search LumiBot's own API docs for guidance
+- **Account & risk:** ``account.positions``, ``account.portfolio``, ``risk.calculate_stock_quantity`` -- current holdings, portfolio state, and exact whole-share sizing
+- **Market data & screening:** ``market.quote``, ``market.quotes``, ``market.last_price``, ``market.last_prices``, ``market.historical_prices``, ``market.load_history_table``, ``scan_bars`` -- current quotes, batch prices, historical bars, and multi-symbol scans
+- **Technical indicators:** ``list_indicators``, ``get_indicator``, ``get_indicators`` -- current-bar and explicit historical-window indicators
+- **Options:** ``options_get_chain``, ``options_get_strikes``, ``options_get_greeks``, ``options_find_strike_for_delta``, ``options_find_expiration``, ``options_evaluate_market``, ``options_calculate_multileg_price``, ``options_check_spread_profit``
+- **Prediction markets:** ``prediction_discover_markets``, ``prediction_get_market``, ``prediction_quote``, ``prediction_submit_order`` -- auto-exposed on prediction brokers such as :doc:`Kalshi <brokers.kalshi>` and hidden on non-prediction brokers
+- **Fundamentals, macro & news:** nine point-in-time SEC EDGAR tools, four FRED/ALFRED macro tools, and ``alpaca_news``
+- **DuckDB & docs:** ``duckdb.query`` and ``lumibot_docs_search`` -- SQL queries over loaded tables and local documentation lookup
+- **Orders:** ``orders.submit``, ``orders.submit_orders``, ``orders.submit_multileg``, ``orders.cancel``, ``orders.modify``, ``orders.open_orders``, ``orders.get_status``, ``orders.wait_for_terminal`` -- individual orders, baskets, atomic spreads, and status reconciliation (plus optional live :doc:`live_order_approval`)
+- **Web, browser, memory, attention & communications:** opt-in ``web_search`` / ``http_request`` / ``read_document`` / ``rss_fetch`` / ``browser_*`` tools (``allow_network=True``), persistent memory and thesis tracking, ``attention_*`` event watches, and permission-gated notifications, email, and Slack tools
 
-These tools give the agent access to positions, prices, history, and order execution without any setup. If you want to add external data on top of these, use ``@agent_tool`` or add MCP servers.
+See :doc:`agents_builtin_tools` for the complete 90-tool reference and permission model.
+
+Fast Decision Models (``self.agents.decide``)
+---------------------------------------------
+
+When your strategy already has structured evidence (bars, indicators, headlines,
+JSON payloads, or chart images) and only needs fast calibrated probabilities,
+categorical choices, or rubric scores without a multi-turn tool loop, call
+``self.agents.decide(...)``:
+
+.. code-block:: python
+
+    decision = self.agents.decide(
+        model="openai/gpt-6-luna",  # or "google/gemini-decision-1"
+        evidence={"symbol": "SPY", "rsi_14": 31.4, "headline": "CPI came in below consensus"},
+        questions={
+            "risk_on": {"type": "predicate", "instructions": "Does this evidence support a long entry?"},
+            "action": {"type": "choice", "instructions": "Choose action.", "choices": ["buy", "hold"]},
+            "score": {"type": "score", "instructions": "Rate conviction.", "levels": ["weak", "moderate", "strong"]},
+        },
+    )
+    prob = decision.probability("risk_on")
+
+Decision models execute in a single forward pass with zero output tokens (via
+OpenAI ``POST /v1/decisions``, Google Gemini ``POST /v1beta/decisions``, or the
+BotSpot managed AI gateway) and replay deterministically from
+``AgentReplayCache`` in backtests. See :doc:`agents_decisions` for runnable
+OpenAI and Gemini multimodal examples.
+
+Parallel Execution, Hybrid Gates, and ADK 2.15.1 Performance
+------------------------------------------------------------
+
+LumiBot's agent runtime runs on **Google ADK 2.15.1+** with built-in concurrency
+and speed primitives designed for fast backtests and low-latency live trading:
+
+- **Parallel read-only tools:** ``GoogleADKRuntime`` configures
+  ``ToolThreadPoolConfig(max_workers=8)`` so concurrent-safe read-only tools
+  (quotes, option chains, prediction quotes, indicators, SEC filings, FRED,
+  news, web/MCP reads) execute concurrently within a turn while mutating order,
+  memory, communication-write, and DuckDB-write calls remain serialized under
+  the manager's shared-state lock.
+- **Parallel agent teams** (``self.agents.run_together``): run multiple named
+  agents concurrently so model calls and read-only tools overlap. Each job can
+  be ``(name, task_prompt, context)``, ``(name, context_dict)``,
+  ``(name, task_prompt)``, ``(name,)``, or ``{"name": ..., "task_prompt": ..., "context": ...}``.
+- **Parallel batch fan-out** (``self.agents.run_batch``): evaluate one named
+  agent across a list of symbols or prompts with bounded parallelism via
+  ``self.agents.run_batch("analyst", items, max_concurrency=4)``.
+- **Hybrid Python gate** (``agent.run_if_triggered``): skip LLM calls on quiet
+  bars cheaply by calling
+  ``self.agents["trader"].run_if_triggered(signal_triggered, task_prompt=..., context=..., skip_reason="no signal")``.
+- **Native Gemini 3+ and Gemini 4 thinking capture:** for Gemini 3+ and
+  Gemini 4 models (e.g. ``google/gemini-4-*`` or ``gemini-4-*``, excluding
+  specialized non-thinking decision/embedding endpoints), LumiBot automatically
+  attaches ADK's ``BuiltInPlanner`` with ``ThinkingConfig(include_thoughts=True)``
+  so explicit thought summaries flow into ``*_agent_detail.parquet`` alongside
+  1M-token context-window awareness.
+- **Health inspection** (``self.agents.health_snapshot()``): returns the
+  machine-readable summary of model calls and skipped runs written to backtest
+  ``settings.json`` under ``agent_health``.
 
 System Prompts
 --------------
@@ -394,12 +521,15 @@ What AI models are supported?
 
 LumiBot ships with first-class support for Gemini, OpenAI (GPT), xAI (Grok), Anthropic (Claude), and any other provider covered by LiteLLM (~100 providers). You pick the model per agent via the ``default_model`` parameter when creating your agent.
 
-The default is ``"openai/gpt-6-luna"`` with medium reasoning effort. Gemini ids (e.g. ``"gemini-3.5-flash-lite"``) take Google ADK's native fast path. Anything else is automatically routed through LiteLLM using the provider-prefixed id format:
+The default is ``"openai/gpt-6-luna"`` with medium reasoning effort. Native Gemini ids (e.g. ``"gemini-4-neon"``, ``"google/gemini-4-argon"``, ``"gemini-3.5-flash-lite"``) take Google ADK's native fast path, with automatic ``BuiltInPlanner`` thinking capture on Gemini 3+ and Gemini 4 models. Anything else is automatically routed through LiteLLM using the provider-prefixed id format:
 
-- Gemini: ``"gemini-3.5-flash-lite"``. Requires ``GEMINI_API_KEY`` for native calls; managed calls use the configured gateway capability
+- Gemini: ``"gemini-4-neon"``, ``"gemini-4-argon"``, ``"gemini-3.5-flash-lite"`` (1M context window). Requires ``GEMINI_API_KEY`` (or ``GOOGLE_API_KEY``) for native calls; managed calls use the configured gateway capability
 - OpenAI: ``"openai/gpt-6-luna"`` (default, medium reasoning), ``"openai/gpt-5.4-mini"``, ``"openai/gpt-5.4"``, ``"openai/gpt-5.4-pro"``, ``"openai/gpt-5.4-nano"``. Requires ``OPENAI_API_KEY``
 - xAI Grok: ``"xai/grok-4.20-0309-reasoning"`` (Grok 4.2, reasoning on, 2M ctx), ``"xai/grok-4-1-fast-reasoning-latest"`` (cheap/fast), or ``"xai/grok-4-latest"`` (older). Requires ``XAI_API_KEY`` or ``GROK_API_KEY``
 - Anthropic Claude: ``"anthropic/claude-opus-4-7"``, ``"anthropic/claude-sonnet-4-6"``. Requires ``ANTHROPIC_API_KEY``
+- Fast Decision Models (via ``self.agents.decide()``): OpenAI ``"gpt-6-luna"`` / ``"openai/gpt-6-luna"`` (``POST /v1/decisions``) and Google Gemini ``"gemini-decision-1"`` / ``"google/gemini-decision-1"`` (``POST /v1beta/decisions``). See :doc:`agents_decisions`.
+
+Providers retire dated model ids every few months. To keep a bot working, use a family alias such as ``"gemini-pro"``, ``"claude-opus"`` or ``"gpt"``; LumiBot resolves it to the family's current model. See :doc:`agents_models`.
 
 The replay cache keys on the model id, so swapping providers on the same backtest produces fresh runs rather than stale cross-model replays. Tool calling is normalized across providers by LiteLLM, so your ``@agent_tool`` functions work unchanged regardless of which model you pick.
 
@@ -421,7 +551,7 @@ broker execution. Some example files include only a backtest runner. See
 Does it work with my broker?
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-LumiBot supports Alpaca, Interactive Brokers, Tradier, Schwab, Tradovate, TopstepX futures (via ProjectX), Bitunix, and selected CCXT crypto paths. Coinbase, Kraken, and WEEX have auto-detected credential paths; KuCoin, Binance, and BitMEX have documented manual CCXT setup paths; Kraken, Binance, KuCoin, BitMEX, Bybit, and OKX have documented backtesting examples. Lumibot does not claim support for every CCXT exchange. Any broker supported by LumiBot works with AI agents. The agent submits orders through the standard LumiBot order execution pipeline.
+LumiBot supports Alpaca, Interactive Brokers, Tradier, Schwab, Tradovate, TopstepX futures (via ProjectX), Bitunix, Kalshi, Polymarket, and selected CCXT crypto paths. Coinbase, Kraken, and WEEX have auto-detected credential paths; KuCoin, Binance, and BitMEX have documented manual CCXT setup paths; Kraken, Binance, KuCoin, BitMEX, Bybit, and OKX have documented backtesting examples. Lumibot does not claim support for every CCXT exchange. Any broker supported by LumiBot works with AI agents. The agent submits orders through the standard LumiBot order execution pipeline (including optional :doc:`live_order_approval` in live mode).
 
 What is @agent_tool?
 ~~~~~~~~~~~~~~~~~~~~

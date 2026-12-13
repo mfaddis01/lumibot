@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import copy
+import math
 import os
+import threading
+import time
 
 from lumibot._lazy_imports import LazyLogger, LazyModule, LazyPytzTimezoneRef, lazy_class
 from lumibot.data_sources import DataSource
@@ -72,13 +76,15 @@ def _parse_timestep_qty_and_unit(*args, **kwargs):
 
 def _schwab_option_symbol(asset) -> str:
     """Schwab OCC-style option symbol used by quotes and price history."""
-    root_symbol = asset.symbol.ljust(6)
+    from lumibot.tools.index_option_roots import index_option_root
+
+    root_symbol = index_option_root(asset.symbol, asset.expiration).ljust(6)
     year_str = asset.expiration.strftime("%y")
     month_str = asset.expiration.strftime("%m")
     day_str = asset.expiration.strftime("%d")
     option_type = "C" if str(asset.right).upper() == "CALL" else "P"
-    strike_whole = int(asset.strike)
-    strike_decimal = int((float(asset.strike) - strike_whole) * 1000)
+    # Round to whole thousandths: truncating (2.3 - 2) * 1000 = 299.999... gives strike 2.299.
+    strike_whole, strike_decimal = divmod(round(float(asset.strike) * 1000), 1000)
     return f"{root_symbol}{year_str}{month_str}{day_str}{option_type}{strike_whole:05d}{strike_decimal:03d}"
 
 
@@ -196,7 +202,75 @@ class SchwabData(DataSource):
         self.client = client
         logger.info(colored("Schwab client set for data source", "green"))
 
+    # ----- live option chain cache -------------------------------------------
     def get_chains(self, asset: Asset, quote: Asset = None, exchange: str = None, strike_count: int = 100) -> dict:
+        """Option chain (expirations and strikes) for ``asset``, kept for a while.
+
+        Expirations and strikes change about once a day, so a chain is fetched once
+        per underlying per ``LUMIBOT_CHAINS_CACHE_SECONDS`` (default 900; 0 fetches
+        every call). Every call gets its own copy, so a strategy that edits the
+        returned chain never changes the kept one. When a kept chain is handed out
+        after 4:00 PM New York time, today's expiration (and any earlier one) is
+        removed from the copy. Prices are never kept here; read them with quotes.
+        """
+        ttl = self._env_seconds("LUMIBOT_CHAINS_CACHE_SECONDS", 900.0)
+        if ttl <= 0:
+            return self._get_chains_uncached(asset, quote=quote, exchange=exchange, strike_count=strike_count)
+        key = (getattr(asset, "symbol", str(asset)), str(getattr(asset, "asset_type", "")), strike_count)
+        lock, _, _ = self._quote_state()
+        cache = self.__dict__.setdefault("_chains_cache", {})
+        now = self._cache_clock()
+        with lock:
+            hit = cache.get(key)
+        if hit is not None and 0 <= now - hit[0] < ttl:
+            logger.debug(f"[ChainCache] {key[0]} served, {now - hit[0]:.0f} s old (keep {ttl:.0f} s)")
+            return self._chain_copy(hit[1], drop_ended=True)
+        chains = self._get_chains_uncached(asset, quote=quote, exchange=exchange, strike_count=strike_count)
+        if chains:
+            with lock:
+                cache[key] = (now, chains)
+            return self._chain_copy(chains, drop_ended=False)
+        return chains
+
+    def _new_york_now(self):
+        clock = getattr(self, "_new_york_clock", None)
+        if callable(clock):
+            return clock()
+        return datetime.datetime.now(_default_pytz())
+
+    def _chain_copy(self, chains, drop_ended: bool):
+        """A copy whose expiration and strike lists can be edited without touching the kept chain."""
+        data = dict(chains)
+        nested = data.get("Chains")
+        if isinstance(nested, dict):
+            data["Chains"] = {
+                right: ({expiry: list(strikes) for expiry, strikes in expirations.items()}
+                        if isinstance(expirations, dict) else copy.copy(expirations))
+                for right, expirations in nested.items()
+            }
+        if drop_ended:
+            try:
+                now_ny = self._new_york_now()
+                today = now_ny.date().isoformat()
+                after_close = (now_ny.hour, now_ny.minute) >= (16, 0)
+                for right in ("CALL", "PUT"):
+                    expirations = (data.get("Chains") or {}).get(right)
+                    if not isinstance(expirations, dict):
+                        continue
+                    for expiry in list(expirations):
+                        day = str(expiry)[:10]
+                        if day < today or (after_close and day == today):
+                            expirations.pop(expiry, None)
+            except Exception as exc:
+                logger.debug(f"[ChainCache] could not drop ended expirations: {exc}")
+        if type(chains) is dict:
+            return data
+        try:
+            return type(chains)(data)
+        except Exception:
+            return data
+
+    def _get_chains_uncached(self, asset: Asset, quote: Asset = None, exchange: str = None, strike_count: int = 100) -> dict:
         """
         Obtains option chain information for the asset (stock) from each
         of the exchanges the options trade on and returns a dictionary
@@ -226,7 +300,7 @@ class SchwabData(DataSource):
         """
         if self.client is None:
             logger.error(colored("No Schwab client available for get_chains", "red"))
-            return {}
+            return _get_chains_class()({})
 
         # Initialize chains structure
         chains = {
@@ -278,7 +352,9 @@ class SchwabData(DataSource):
                 params["strike_range"] = strike_range
 
             def fetch_chain_data():
+                self._before_market_data_request("option chain")
                 response = self.client.get_option_chain(**params)
+                self._after_market_data_response(response, "option chain")
                 if not response:
                     logger.error(colored(f"No response from API for {asset.symbol}", "red"))
                     return None
@@ -297,7 +373,7 @@ class SchwabData(DataSource):
 
             data = fetch_chain_data()
             if data is None:
-                return {}
+                return _get_chains_class()({})
 
             # Extract option data for both call and put types
             success = False
@@ -309,7 +385,11 @@ class SchwabData(DataSource):
                     return False
 
                 option_dates = data[map_key]
+                if not isinstance(option_dates, dict):
+                    return False
                 for exp_date_str, strikes_data in option_dates.items():
+                    if not isinstance(strikes_data, dict):
+                        continue
                     # Format the expiration date (assumed format: YYYY-MM-DD:days_to_expiry)
                     exp_date = exp_date_str.split(':')[0]  # Extract just the date part
 
@@ -338,7 +418,7 @@ class SchwabData(DataSource):
                 params["strike_range"] = self.client.Options.StrikeRange.ALL
                 data = fetch_chain_data()
                 if data is None:
-                    return {}
+                    return _get_chains_class()({})
                 chains["Chains"] = {"CALL": {}, "PUT": {}}
                 call_success = extract_option_data("CALL")
                 put_success = extract_option_data("PUT")
@@ -360,6 +440,7 @@ class SchwabData(DataSource):
 
             if not success:
                 logger.error(colored(f"No option data found for {asset.symbol}", "red"))
+                return _get_chains_class()({})
 
             # Wrap into Chains entity for richer interface (backwards-compatible: Chains inherits dict)
             try:
@@ -369,7 +450,7 @@ class SchwabData(DataSource):
 
         except Exception as e:
             logger.error(colored(f"Error getting option chains for {asset.symbol}: {str(e)}", "red"))
-            return {}
+            return _get_chains_class()({})
 
     def get_chain_full_info(
         self, asset: Asset, expiry, chains=None, underlying_price=None,
@@ -395,6 +476,7 @@ class SchwabData(DataSource):
         if strike_min is not None and strike_max is not None and strike_min > strike_max:
             raise ValueError("strike_min must not exceed strike_max")
 
+        self._before_market_data_request("option chain")
         response = self.client.get_option_chain(
             symbol=asset.symbol,
             contract_type=self.client.Options.ContractType.ALL,
@@ -403,6 +485,7 @@ class SchwabData(DataSource):
             to_date=expiry,
             include_underlying_quote=False,
         )
+        self._after_market_data_response(response, "option chain")
         status = getattr(response, "status_code", None)
         if status != 200:
             # Do not include provider bodies: they may contain account details.
@@ -630,6 +713,7 @@ class SchwabData(DataSource):
 
             def fetch(range_start, range_end):
                 """One Schwab candle read for [range_start, range_end]. Errors raise; nothing is cached."""
+                self._before_market_data_request("price history")
                 if timestep_unit == "day":
                     response = self.client.get_price_history_every_day(
                         symbol,
@@ -646,6 +730,7 @@ class SchwabData(DataSource):
                         end_datetime=range_end.to_pydatetime(),
                         need_extended_hours_data=include_after_hours,
                     )
+                self._after_market_data_response(response, "price history")
                 if hasattr(response, 'status_code'):
                     if response.status_code != 200:
                         raise RuntimeError(f"Schwab price history returned {response.status_code}: {response.text}")
@@ -703,6 +788,38 @@ class SchwabData(DataSource):
             logger.error(colored(f"Error getting historical prices for {asset.symbol}: {str(e)}", "red"))
             return None
 
+    def get_yesterday_dividends(self, assets, quote=None):
+        """Return empty dividend mapping for Schwab live data without issuing per-symbol HTTP calls.
+
+        Schwab price-history candles do not include dividend fields and live Schwab accounts
+        credit dividends directly to account cash.
+        """
+        from lumibot.entities import AssetsMapping
+
+        return AssetsMapping({})
+
+    @staticmethod
+    def _finite_float_or_none(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        return numeric if math.isfinite(numeric) else None
+
+    @staticmethod
+    def _finite_size_or_none(value):
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(numeric) else None
+
     def get_last_price(self, asset, quote=None, exchange=None) -> Union[float, Decimal, None]:
         """
         Get the last price of an asset from Schwab API.
@@ -723,9 +840,11 @@ class SchwabData(DataSource):
             # Get the quote for the asset
             asset_quote = self.get_quote(asset, quote, exchange)
 
-            # If we have a valid quote with a price, return it
+            # If we have a valid quote with a finite price, return it
             if asset_quote and asset_quote.price is not None:
-                return float(asset_quote.price)
+                price_val = self._finite_float_or_none(asset_quote.price)
+                if price_val is not None:
+                    return price_val
 
             logger.warning(colored(f"Could not find last price for {asset.symbol}", "yellow"))
             return None
@@ -757,17 +876,192 @@ class SchwabData(DataSource):
         times = [value for value in (quote_time, bid_time, ask_time) if value is not None]
         timestamp = max(times) if times else datetime.datetime.now(datetime.timezone.utc)
         return _get_quote_class()(
-            asset=asset, price=quote_info.get("lastPrice"),
-            bid=quote_info.get("bidPrice"), ask=quote_info.get("askPrice"),
-            volume=quote_info.get("totalVolume"), timestamp=timestamp,
+            asset=asset,
+            price=self._finite_float_or_none(quote_info.get("lastPrice")),
+            bid=self._finite_float_or_none(quote_info.get("bidPrice")),
+            ask=self._finite_float_or_none(quote_info.get("askPrice")),
+            volume=self._finite_size_or_none(quote_info.get("totalVolume")),
+            timestamp=timestamp,
             quote_time=quote_time, bid_time=bid_time, ask_time=ask_time,
-            bid_size=quote_info.get("bidSize"), ask_size=quote_info.get("askSize"),
-            change=quote_info.get("netChange"),
-            percent_change=quote_info.get("netPercentChangeInDouble"),
+            bid_size=self._finite_size_or_none(quote_info.get("bidSize")),
+            ask_size=self._finite_size_or_none(quote_info.get("askSize")),
+            change=self._finite_float_or_none(quote_info.get("netChange")),
+            percent_change=self._finite_float_or_none(quote_info.get("netPercentChangeInDouble")),
             raw_data=asset_quote, symbol_used=symbol,
         )
 
+    def _quote_clock(self) -> float:
+        clock = getattr(self, "_schwab_now", None)
+        return float(clock()) if callable(clock) else time.monotonic()
+
+    def _request_pacer(self):
+        from lumibot.brokers.schwab_request_pacer import pacer_for_client
+
+        return pacer_for_client(self.client)
+
+    def _before_market_data_request(self, label: str) -> None:
+        """Honor a Schwab Retry-After and the local request budget before calling Schwab.
+
+        Every market-data endpoint (quotes, option chains, price history) shares
+        one cooldown: a 429 on any of them pauses all of them. Raises
+        RateLimitedError without sending anything.
+        """
+        pacer = self._request_pacer()
+        pacer.check_cooldown("market_data", now=self._quote_clock(), label=label)
+        pacer.acquire("data")
+
+    def _after_market_data_response(self, response, label: str) -> None:
+        from lumibot.tools.http_retry_after import RateLimitedError
+
+        status = getattr(response, "status_code", None)
+        pacer = self._request_pacer()
+        if status == 429:
+            wait = pacer.record_429("market_data", response, now=self._quote_clock())
+            raise RateLimitedError(
+                f"Schwab {label} request failed (status 429, rate limited; retry after {wait:.1f} seconds)",
+                retry_after_seconds=wait,
+            )
+        if status == 200:
+            pacer.clear_cooldown("market_data")
+
+    # ----- live quote cache and prefetch -------------------------------------
+    # A strategy that asks for the same quotes every iteration pays one request per
+    # iteration instead of one per symbol: at the start of each live iteration the
+    # executor calls prefetch_quotes(), which fetches every asset asked for in the last
+    # LUMIBOT_QUOTE_PREFETCH_ITERATIONS iterations (default 2; never older than 300 s)
+    # in as few requests as possible (LUMIBOT_QUOTE_PREFETCH_BATCH symbols each,
+    # default 250). get_quote(s) then serve a quote only while it is younger than
+    # LUMIBOT_QUOTE_MAX_AGE seconds (default 1.0; 0 turns cache and prefetch off) and
+    # set quote.cache_age_seconds. An absent quote (None) is never kept; assets Schwab
+    # cannot quote (crypto) never enter the prefetch list.
+    _PREFETCH_LIMIT = 1000
+    _PREFETCH_WINDOW_SECONDS = 300.0
+
+    @staticmethod
+    def _env_seconds(name, default):
+        raw = os.environ.get(name)
+        if raw is None or not str(raw).strip():
+            return float(default)
+        try:
+            value = float(raw)
+        except ValueError:
+            return float(default)
+        return value if value > 0 and math.isfinite(value) else 0.0
+
+    def _cache_clock(self) -> float:
+        return time.monotonic()
+
+    def _quote_state(self):
+        state = self.__dict__.get("_quote_cache_state")
+        if state is None:
+            state = self.__dict__.setdefault(
+                "_quote_cache_state", (threading.Lock(), {}, {"wanted": {}, "iteration": 0, "stats": None})
+            )
+        return state
+
+    def _note_quote_stats(self, served_ages, fetched):
+        lock, _, meta = self._quote_state()
+        now = self._cache_clock()
+        line = None
+        with lock:
+            stats = meta["stats"]
+            if stats is None:
+                stats = meta["stats"] = {"since": now, "served": 0, "fetched": 0, "oldest": 0.0}
+            stats["served"] += len(served_ages)
+            stats["fetched"] += fetched
+            if served_ages:
+                stats["oldest"] = max(stats["oldest"], max(served_ages))
+            if now - stats["since"] >= 60 and (stats["served"] or stats["fetched"]):
+                line = (
+                    f"[QuoteCache] last {now - stats['since']:.0f} s: {stats['served']} quotes served from memory "
+                    f"(oldest {stats['oldest']:.2f} s, limit {self._env_seconds('LUMIBOT_QUOTE_MAX_AGE', 1.0):.2f} s), "
+                    f"{stats['fetched']} fetched"
+                )
+                meta["stats"] = None
+        if line:
+            logger.info(line)
+
+    def prefetch_quotes(self) -> int:
+        """Fetch recently asked-for quotes together; returns the number of requests sent."""
+        if self._env_seconds("LUMIBOT_QUOTE_MAX_AGE", 1.0) <= 0 or self.client is None:
+            return 0
+        keep = max(1, int(self._env_seconds("LUMIBOT_QUOTE_PREFETCH_ITERATIONS", 2.0) or 1))
+        lock, _, meta = self._quote_state()
+        now = self._cache_clock()
+        with lock:
+            meta["iteration"] += 1
+            iteration = meta["iteration"]
+            wanted = meta["wanted"]
+            for asset, (asked_at, asked_iteration) in list(wanted.items()):
+                if now - asked_at > self._PREFETCH_WINDOW_SECONDS or iteration - asked_iteration > keep:
+                    wanted.pop(asset, None)
+            assets = list(wanted)[: self._PREFETCH_LIMIT]
+        if not assets:
+            return 0
+        size = min(500, max(1, int(self._env_seconds("LUMIBOT_QUOTE_PREFETCH_BATCH", 250.0) or 250)))
+        batches = [assets[i:i + size] for i in range(0, len(assets), size)]
+        workers = min(len(batches), max(1, int(self._env_seconds("LUMIBOT_QUOTE_PREFETCH_WORKERS", 2.0) or 1)))
+
+        def fetch(batch):
+            try:
+                self._fetch_quotes_uncached(batch, batch_size=size)
+                return True
+            except Exception as exc:
+                # Never retried here: the strategy's own get_quote asks again and keeps
+                # its normal error contract. Drop the batch so a bad symbol cannot
+                # fail every iteration's prefetch.
+                with lock:
+                    for asset in batch:
+                        wanted.pop(asset, None)
+                logger.warning(f"[QuoteCache] prefetch of {len(batch)} quotes failed: {exc}")
+                return False
+
+        if workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="schwab-quote-prefetch") as executor:
+                list(executor.map(fetch, batches))
+        else:
+            for batch in batches:
+                fetch(batch)
+        return len(batches)
+
     def get_quotes(self, assets, quote=None, exchange=None):
+        """Quotes for many assets; live, served from memory while younger than LUMIBOT_QUOTE_MAX_AGE.
+
+        See the quote cache notes above. Missing quotes are fetched in batches.
+        """
+        assets = list(dict.fromkeys(assets))
+        if not assets:
+            return {}
+        for asset in assets:
+            if not _schwab_market_symbol(asset):
+                raise ValueError("Schwab does not support the requested quote asset")
+        max_age = self._env_seconds("LUMIBOT_QUOTE_MAX_AGE", 1.0)
+        if max_age <= 0:
+            return self._fetch_quotes_uncached(assets)
+        lock, cache, meta = self._quote_state()
+        now = self._cache_clock()
+        result, missing, ages = {}, [], []
+        with lock:
+            for asset in assets:
+                meta["wanted"][asset] = (now, meta["iteration"])
+                hit = cache.get(asset)
+                if hit is not None and hit[1] is not None and 0 <= now - hit[0] <= max_age:
+                    try:
+                        hit[1].cache_age_seconds = now - hit[0]
+                    except Exception:
+                        pass
+                    result[asset] = hit[1]
+                    ages.append(now - hit[0])
+                else:
+                    missing.append(asset)
+        if missing:
+            result.update(self._fetch_quotes_uncached(missing))
+        self._note_quote_stats(ages, len(missing))
+        return {asset: result.get(asset) for asset in assets}
+
+    def _fetch_quotes_uncached(self, assets, quote=None, exchange=None, batch_size=50):
         """Fetch exact stock/option/future contracts in batches of at most 50.
 
         Return every requested Asset mapped to a Quote or None when its symbol
@@ -787,11 +1081,20 @@ class SchwabData(DataSource):
         if self.client is None:
             raise ConnectionError("No Schwab client available for quotes")
         result = {}
-        for offset in range(0, len(assets), 50):
-            batch = assets[offset:offset + 50]
+        # Each batch's quotes are as old as that batch's response, not the last one's:
+        # a slow later batch must not make earlier quotes look newly fetched.
+        observed_at = {}
+        for offset in range(0, len(assets), batch_size):
+            batch = assets[offset:offset + batch_size]
+            # Schwab may have asked us to wait (HTTP 429 + Retry-After). Fail
+            # visibly without another request; never invent or reuse a quote.
+            self._before_market_data_request("quote")
             response = self.client.get_quotes([symbols[asset] for asset in batch])
-            if getattr(response, "status_code", None) != 200:
-                raise ConnectionError(f"Schwab quote request failed (status {getattr(response, 'status_code', None)})")
+            self._after_market_data_response(response, "quote")
+            batch_stamp = self._cache_clock()
+            status = getattr(response, "status_code", None)
+            if status != 200:
+                raise ConnectionError(f"Schwab quote request failed (status {status})")
             payload = response.json()
             if not isinstance(payload, dict):
                 raise ValueError("Invalid Schwab quotes response")
@@ -813,7 +1116,51 @@ class SchwabData(DataSource):
                 if reported is not None and str(reported).upper() != symbol.upper():
                     raise ValueError("Schwab quote contract does not match the requested asset")
                 result[asset] = self._quote_from_response(asset, matches[0], data)
+                observed_at[asset] = batch_stamp
+        if self._env_seconds("LUMIBOT_QUOTE_MAX_AGE", 1.0) > 0:
+            lock, cache, _ = self._quote_state()
+            now = self._cache_clock()
+            with lock:
+                for asset, value in result.items():
+                    if value is None:
+                        cache.pop(asset, None)
+                        continue
+                    stamp = observed_at.get(asset, now)
+                    try:
+                        value.cache_age_seconds = max(0.0, now - stamp)
+                    except Exception:
+                        pass
+                    cache[asset] = (stamp, value)
         return result
+
+    def get_last_prices(self, assets, quote=None, exchange=None):
+        """Last prices for many assets with one quote request per 50 symbols.
+
+        The generic implementation asks for one quote per asset. If the batch
+        fails (for example HTTP 429), every price is None and the failure is
+        logged; the batch is never split into per-symbol retries.
+        """
+        from lumibot.entities import AssetsMapping
+
+        assets = list(dict.fromkeys(assets))
+        result = {asset: None for asset in assets}
+        if not assets:
+            return AssetsMapping(result)
+        supported = [asset for asset in assets if _schwab_market_symbol(asset)]
+        if not supported:
+            return AssetsMapping(result)
+        try:
+            quotes = self.get_quotes(supported, quote=quote, exchange=exchange)
+        except Exception as exc:
+            logger.error(colored(f"Error in get_last_prices for {len(supported)} assets: {exc}", "red"))
+            return AssetsMapping(result)
+        for asset in supported:
+            asset_quote = quotes.get(asset)
+            if asset_quote is not None and asset_quote.price is not None:
+                price_val = self._finite_float_or_none(asset_quote.price)
+                if price_val is not None:
+                    result[asset] = price_val
+        return AssetsMapping(result)
 
     def get_quote(self, asset, quote=None, exchange=None) -> Quote:
         """Get one quote, preserving the existing None-on-error contract."""

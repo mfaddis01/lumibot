@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from lumibot.entities.smart_limit import SmartLimitConfig
 
 import lumibot.entities as entities
+from lumibot.entities import _status_clock
 
 from lumibot._lazy_imports import LazyLogger, lazy_class
 from lumibot.tools.types import check_positive, check_price
@@ -118,6 +119,7 @@ VALID_STATUS = [
     "new",
     "open",
     "submitted",
+    "awaiting_approval",
     "fill",
     "partial_fill",
     "cancelling",
@@ -152,6 +154,8 @@ STATUS_ALIAS_MAP = {
     "apipending": "new",  # IBKR status
     "rejected": "error",  # Tradier status
     "submit": "submitted",
+    "pending_approval": "awaiting_approval",  # MetaMask Agent Wallet MFA approval
+    "awaiting_mfa": "awaiting_approval",  # MetaMask Agent Wallet MFA approval
     "done_for_day": "done_for_day",  # Alpaca status
     "replaced": "replaced",  # Alpaca status
     "stopped": "stopped",  # Alpaca status
@@ -175,6 +179,17 @@ _SERIALIZING_ORDERS: ContextVar[frozenset] = ContextVar("lumibot_serializing_ord
 
 class Order:
     Transaction = namedtuple("Transaction", ["quantity", "price"])
+
+    # Freshness labels (live). ``status_updated_at``: UTC time the status last changed.
+    # ``status_checked_at``: UTC time a broker read last confirmed it. ``status_source``:
+    # "rest" or "stream" when the adapter reports where the status came from (Schwab
+    # does); None when the adapter does not say (every other broker today).
+    status_updated_at = None
+    status_source = None
+    status_checked_at = None
+    # Turned on by live brokers (Broker._enable_order_status_times); backtests create
+    # many orders and never pay for the wall-clock call.
+    _record_status_times = _status_clock.ENABLED
 
     class OrderClass(StrEnum):
         SIMPLE = "simple"
@@ -206,6 +221,7 @@ class Order:
     class OrderStatus(StrEnum):
         UNPROCESSED = "unprocessed"
         SUBMITTED = "submitted"
+        AWAITING_APPROVAL = "awaiting_approval"
         OPEN = "open"
         NEW = "new"
         CANCELLING = "cancelling"
@@ -232,6 +248,7 @@ class Order:
         OrderStatus.STOPPED,
         OrderStatus.UNPROCESSED,
         OrderStatus.SUBMITTED,
+        OrderStatus.AWAITING_APPROVAL,
         OrderStatus.OPEN,
         OrderStatus.NEW,
         OrderStatus.CANCELLING,
@@ -242,6 +259,7 @@ class Order:
     _ORDER_CLASS_BY_VALUE = {oc.value: oc for oc in OrderClass}
     _ORDER_CLASS_VALUES_STR = ", ".join(oc.value for oc in OrderClass)
     _ORDER_TYPE_VALUES_STR = ", ".join(ot.value for ot in OrderType)
+    _ORDER_STATUS_BY_VALUE = {status.value: status for status in OrderStatus}
 
     def __init__(
         self,
@@ -500,7 +518,7 @@ class Order:
         self.symbol = self.asset.symbol if self.asset else None
         self.identifier = identifier if identifier else _uuid4_hex()
         self.parent_identifier = None
-        self._status = "unprocessed"
+        self._status = Order.OrderStatus.UNPROCESSED
         self._date_created = date_created
         self.side = None
         self.time_in_force = time_in_force
@@ -800,6 +818,8 @@ class Order:
     def update_trail_stop_price(self, price):
         """Update the trail stop price.
         This will be used to determine if a trailing stop order should be triggered in a backtest.
+        Buy thresholds can only decrease; sell thresholds can only increase.
+        Backtesting uses a fractional percentage offset (0.02 means 2%).
 
         Parameters
         ----------
@@ -1160,13 +1180,30 @@ class Order:
 
     @status.setter
     def status(self, value):
+        # Remember when the status really changed (UTC). Compare after alias mapping so
+        # "filled" -> "fill" or "Filled" -> "fill" is not counted as a change.
+        if not Order._record_status_times:
+            self._set_status_value(value)
+            return
+        previous = getattr(self, "_status", None)
+        self._set_status_value(value)
+        if value is not None and getattr(self, "_status", None) != previous:
+            self.status_updated_at = datetime.datetime.now(datetime.timezone.utc)
+
+    def _set_status_value(self, value):
+        if isinstance(value, Order.OrderStatus):
+            self._status = value
+            return
         if value and isinstance(value, str):
-            if value.lower() in STATUS_ALIAS_MAP:
-                self._status = STATUS_ALIAS_MAP[value.lower()]
-            elif value.lower() in VALID_STATUS:
-                self._status = value.lower()
+            normalized = value.lower()
+            canonical = STATUS_ALIAS_MAP.get(normalized, normalized)
+            enum_member = Order._ORDER_STATUS_BY_VALUE.get(canonical)
+            if enum_member is not None:
+                self._status = enum_member
+            elif canonical in VALID_STATUS:
+                self._status = canonical
             else:
-                self._status = value.lower()
+                self._status = canonical
                 # Log an error
                 logger.error(f"Invalid order status: {value}")
 

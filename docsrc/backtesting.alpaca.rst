@@ -63,6 +63,56 @@ request, saved in the Alpaca cache folder so a rerun downloads nothing, and neve
 a symbol simply has fewer bars (a recent listing, an option that rarely trades), you get the bars
 that exist, so check ``len(bars.df)`` before using a long lookback.
 
+Index data (VIX, SPX) in an Alpaca options backtest
+---------------------------------------------------
+
+Alpaca has no index history, so an option strategy that reads the VIX or SPX needs those bars
+from another provider. Give ``BACKTESTING_DATA_SOURCE`` a JSON map whose ``default`` is
+``alpaca`` and name the provider for the other asset types:
+
+.. code-block:: bash
+
+   export BACKTESTING_DATA_SOURCE='{"default":"alpaca","index":"ibkr"}'
+
+- Alpaca stays the backtest engine. Stocks, ETFs, crypto, option chains, option prices and option
+  fills all come from Alpaca, exactly as with ``BACKTESTING_DATA_SOURCE=alpaca``.
+- Only the asset types the map gives to another provider (``index`` above) are read from that
+  provider, at the same simulated time and bar size.
+- A map without another provider behaves like plain ``alpaca``.
+- An index benchmark (``benchmark_asset=Asset("SPX", asset_type="index")``) that Alpaca cannot
+  serve is read from the public daily series; if that is unavailable too, the benchmark line is
+  left empty with a warning. The backtest itself still finishes and keeps its results.
+
+.. code-block:: python
+
+   vix = self.get_last_price(Asset("VIX", asset_type="index"))   # from the "index" provider
+   chains = self.get_chains(Asset("SPY"))                        # from Alpaca
+
+5, 10, 15 and 30-minute bars from the minute cache
+--------------------------------------------------
+
+When a stock backtest asks for 5, 10, 15 or 30-minute bars and its 1-minute bars are already
+in the cache, LumiBot builds the bars from the minutes instead of downloading a second series.
+It does this only when the answer is identical to Alpaca's own bars: every requested bar is
+inside today's regular session (09:30 to 16:00 New York). Measured on recorded data, Alpaca's
+regular-session 5, 10, 15 and 30-minute bars equal the rebuilt ones in open, high, low, close
+and volume (8,448 of 8,448 bars, including a half day and a stressed week).
+
+.. code-block:: python
+
+    # At 10:15 with minute bars cached: the three finished bars (09:30, 09:45, 10:00), no download.
+    bars = self.get_historical_prices("SPY", 3, "15 minutes")
+
+Limits:
+
+- A request that reaches before today's open (for example 20 five-minute bars at 10:00), or
+  that is made after the close, downloads Alpaca's series as before, because that series also
+  holds pre-market and after-hours bars. Once downloaded, Alpaca's series is always used.
+- Stocks and ETFs only. Options, crypto, hourly and daily bars are unchanged.
+- It is on by default. To always download Alpaca's series, pass
+  ``"intraday_bars_from_minutes": False`` in the data source config or set
+  ``BACKTESTING_INTRADAY_BARS_FROM_MINUTES=false``.
+
 Options example
 ---------------
 
@@ -149,20 +199,33 @@ How option data works
 
 - **Chains.** Expirations run from the simulated date through 90 days later. ``OptionsHelper``
   can narrow or widen that with its expiration hints. Only standard 100-share contracts are
-  listed. Chains are cached per underlying and simulated date in memory and on disk, and one
-  contract listing is reused for later days, so calling ``get_chains()`` every bar is cheap.
+  listed. Contracts are cached per underlying and expiration month in memory and on disk, so
+  each month is fetched from Alpaca once and calling ``get_chains()`` every bar is cheap. A
+  2-year backtest makes a few dozen contract-listing calls, not one per day.
+- **Index options.** Write ``Asset("SPX", asset_type="option", ...)`` for any expiration.
+  Alpaca lists weekly and 0DTE index contracts under their own root (SPXW, NDXP, RUTW, VIXW)
+  and the standard monthly under the index (SPX, NDX, RUT, VIX); LumiBot picks the right one
+  from the expiration, and the chain for SPX includes both. Naming SPXW yourself also works.
 - **Prices.** Option bars are real trades. LumiBot never fills the gaps between trades.
   ``get_last_price()`` returns the open of a bar that traded in the current minute (or day),
   otherwise the close of the most recent earlier trade, and ``None`` before the first trade.
 - **Fills.** An option fill price always belongs to the fill bar. If the contract traded in the
   current minute (or day), the fill uses that real trade. If it did not, the fill is a
-  Black-Scholes estimate for that bar, built from the contract's most recent real trade (or the
-  nearest strike's when the contract never traded). Estimates are used as computed and marked
+  Black-Scholes estimate for that bar. When the strategy has already loaded at least five other
+  contracts of the same expiration (a delta or price search across strikes does this), the
+  estimate uses a volatility smile fitted across their recent trades. Otherwise it is built from
+  the contract's most recent real trade (or the nearest strike's when the contract never
+  traded). Nothing extra is downloaded for the smile. Estimates are used as computed and marked
   ``price_source=estimated`` in the trades file. Alpaca has no historical option quotes, so
   fills here are either ``trade`` or ``estimated``. If no price can be found at all, the order
   keeps working until one can, or until its time in force ends. See
   :doc:`backtesting.how_orders_fill`.
 - **No data.** A contract with no bars at all logs one clear error and its price is ``None``.
+- **Speed on long backtests.** The first time a strategy reads an option contract, LumiBot loads
+  its trades from the month a week before the simulated date through its expiry, not from the
+  backtest start. Earlier trades load only when a lookup needs them (a contract with no trade
+  yet, or a longer history request). Results are the same; a two-year
+  weekly spread backtest reads far fewer cached files.
 
 Known limits
 ------------

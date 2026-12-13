@@ -17,6 +17,9 @@ browser.
 
 - **Average Annual Return:** The yearly return of the strategy.
 - **Total Return:** The overall return from the start to the end of the backtest period.
+  In ``*_tearsheet.csv`` and ``*_tearsheet_metrics.json`` it is written with two
+  decimals, like the other rows (for example ``1.67%``, not ``2%``). The HTML page
+  keeps the report library's whole-percent figure.
 - **Sharpe Ratio:** A measure of risk-adjusted return.
 - **RoMaD (Return over Maximum Drawdown):** A ratio that compares return to the maximum drawdown.
 - **Sortino Ratio:** A variation of the Sharpe ratio that differentiates harmful volatility from total overall volatility.
@@ -39,6 +42,21 @@ Alongside ``*_tearsheet.html``, LumiBot also writes ``*_tearsheet_metrics.json``
   ``Strategy.tearsheet_custom_metrics(...)``.
 - Percentage-style built-in tearsheet metrics are stored as raw decimals in JSON.
 - The monthly downside row is named ``Worst 1-Month Return``.
+- The strategy's own numbers (``Sharpe``, ``Sortino``, ``Max Drawdown``,
+  ``Total Return`` and the rest of ``scalar_metrics``) do not need a benchmark.
+  A backtest run with ``benchmark_asset=None``, or with a benchmark that has no
+  prices for the tested window, still gets the full report and
+  ``metadata.status`` ``"ok"``. Only the comparison is left out, and the file
+  says so::
+
+      "metadata": {"status": "ok", "benchmark": {"status": "unavailable", "reason": "no_benchmark"}}
+
+  ``reason`` is ``no_benchmark``, ``benchmark_does_not_cover_window`` or
+  ``benchmark_is_flat``. No ``benchmark_scalar_metrics`` are written in that
+  case, and benchmark returns are never filled in for days it does not have.
+- ``metadata.status`` ``"unavailable"`` now only means the strategy itself has
+  no usable return series (``insufficient_data``: no account values;
+  ``degenerate_returns``: the account value never moved, usually zero trades).
 
 Cashflow-adjusted returns
 -------------------------

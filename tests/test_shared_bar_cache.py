@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import queue
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -200,6 +204,60 @@ def test_coverage_from_rows_does_not_claim_a_truncated_start():
     assert len(calls) == 2
     expected = frame.loc["2026-03-02":"2026-03-03 00:00"]
     assert len(result) == len(expected)
+
+
+def _check_truncated_tail_is_retried(*, legacy_coverage):
+    item = series()
+    _, _, frame = provider()
+    calls = []
+
+    def fetch(start, stop):
+        calls.append((start, stop))
+        rows = frame[(frame.index >= start) & (frame.index < stop)]
+        return rows[rows.index < pd.Timestamp("2026-03-02 12:00", tz="UTC")] if len(calls) == 1 else rows
+
+    options = {} if legacy_coverage else {"coverage_through_rows": True}
+    first = sbc.read_bars(item, "2026-03-02", "2026-03-03", fetch, now=NOW,
+                          coverage_from_rows=True, **options)
+    assert first.index[-1] == pd.Timestamp("2026-03-02 11:59", tz="UTC")
+    # A later reader must ask for the previously unavailable tail, even when an
+    # older writer incorrectly marked that missing range as complete.
+    sbc._reset_process_memory()
+    second = sbc.read_bars(item, "2026-03-02", "2026-03-03", fetch, now=NOW,
+                           coverage_from_rows=True, coverage_through_rows=True)
+    assert len(calls) == 2
+    expected = frame.loc["2026-03-02":"2026-03-03 00:00"]
+    pd.testing.assert_frame_equal(second[["close"]], expected[["close"]], check_freq=False, check_names=False)
+    assert calls[1][0] >= pd.Timestamp("2026-03-02 11:59", tz="UTC")
+    # Once the tail is real, the same request is a hit again.
+    sbc.read_bars(item, "2026-03-02", "2026-03-03", fetch, now=NOW,
+                  coverage_from_rows=True, coverage_through_rows=True)
+    assert len(calls) == 2
+
+
+def test_row_bounded_coverage_refetches_a_truncated_tail():
+    _check_truncated_tail_is_retried(legacy_coverage=False)
+
+
+def test_row_bounded_coverage_repairs_legacy_overstated_tail():
+    _check_truncated_tail_is_retried(legacy_coverage=True)
+
+
+def test_default_coverage_keeps_a_complete_sparse_range():
+    item = series(timestep="1hour")
+    _, _, frame = provider(freq="h")
+    calls = []
+
+    def fetch(start, stop):
+        calls.append((start, stop))
+        return frame[(frame.index >= start) & (frame.index < stop) &
+                     (frame.index.weekday < 5) & (frame.index.hour >= 9) & (frame.index.hour <= 16)]
+
+    first = sbc.read_bars(item, "2026-03-13", "2026-03-15", fetch, now=NOW)
+    second = sbc.read_bars(item, "2026-03-13", "2026-03-15", fetch, now=NOW)
+    assert len(calls) == 1  # a complete provider answer may legitimately end before a weekend
+    assert first.index[-1] == pd.Timestamp("2026-03-13 16:00", tz="UTC")
+    pd.testing.assert_frame_equal(first, second)
 
 
 class SlowRemote:
@@ -702,3 +760,60 @@ def test_memory_layer_is_bounded_by_bytes_not_a_count_of_64(monkeypatch, isolate
         sbc.read_bars(item, "2026-03-02", "2026-03-02 01:00", fetch, now=NOW)
     assert 0 < len(sbc._Store._memory) < 100
     assert sbc._Store._memory_bytes <= 0.05 * 1024 * 1024
+
+
+class _EmptyQueue(queue.Queue):
+    """A queue with no jobs that records how long each worker wait asked for."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+
+    def get(self, block=True, timeout=None):
+        self.waits.append(timeout)
+        raise queue.Empty
+
+
+def test_idle_upload_worker_does_not_hold_a_finished_process_open(monkeypatch):
+    # Production chart reads, 2026-11-21: the result was ready at 2.1 s and the process exited at
+    # 7.7 s, because this non-daemon worker sat in a 5-second queue wait after the last upload.
+    class FinishedMainThread:
+        @staticmethod
+        def is_alive():
+            return False
+
+    monkeypatch.setattr(sbc.threading, "main_thread", lambda: FinishedMainThread())
+    uploader = sbc._Uploader()
+    jobs = _EmptyQueue()
+    uploader._queues[0] = jobs
+
+    uploader._run(0)
+
+    assert jobs.waits and max(jobs.waits) < 1
+
+
+def test_idle_upload_worker_stays_available_while_the_process_runs(monkeypatch):
+    monkeypatch.setattr(sbc, "UPLOAD_WORKER_IDLE_SECONDS", 0.05)
+    uploader = sbc._Uploader()
+    jobs = _EmptyQueue()
+    uploader._queues[0] = jobs
+
+    uploader._run(0)
+
+    assert len(jobs.waits) > 1
+
+
+def test_upload_queued_just_before_exit_still_finishes(tmp_path):
+    marker = tmp_path / "uploaded"
+    program = (
+        "import pathlib, time\n"
+        "from lumibot.tools import shared_bar_cache as sbc\n"
+        f"marker = pathlib.Path({str(marker)!r})\n"
+        "def job(remote_allowed):\n"
+        "    time.sleep(0.3)\n"
+        "    marker.write_text('done')\n"
+        "sbc._UPLOADER.submit('one-path', job)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(sbc.__file__).parents[2]), "LUMIBOT_DISABLE_DOTENV": "true"}
+    subprocess.run([sys.executable, "-c", program], check=True, env=env, cwd=tmp_path)
+    assert marker.read_text() == "done"

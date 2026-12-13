@@ -235,6 +235,9 @@ class Trader:
         if self.is_backtest_broker:
             strat.verify_backtest_inputs(strat.backtesting_start, strat.backtesting_end)
             logger.info("Backtesting starting...")
+        else:
+            # One tip: a bot on a laptop stops when the laptop does; never raises.
+            botspot_hint.show_live_run_tip(logger)
 
         profiling = self._get_backtest_profiling_config(strat=strat, base_filename=base_filename)
 
@@ -247,6 +250,8 @@ class Trader:
 
             if threading.current_thread() is threading.main_thread():
                 signal.signal(signal.SIGINT, self._stop_pool)
+                if hasattr(signal, "SIGTERM"):
+                    signal.signal(signal.SIGTERM, self._stop_pool)
         except ValueError:
             # Not in main thread: skip custom SIGINT handler
             pass
@@ -288,6 +293,10 @@ class Trader:
             if self.is_backtest_broker:
                 # Don't override the logger level - respect the quiet logs setting
                 logger.info("Backtesting finished")
+                # One tip about running the strategy in the cloud; never raises.
+                from lumibot.components.agents import botspot_hint as _botspot_hint
+
+                _botspot_hint.show_backtest_finished_tip(logger)
 
                 if strat._analyze_backtest:
                     from lumibot.tools import backtest_telemetry
@@ -448,13 +457,12 @@ class Trader:
     def _join_pool(self):
         for strategy_thread in self._pool:
             strategy_thread.join()
-            
-        # For backtesting, check if any strategy failed and raise exception
-        if self.is_backtest_broker:
-            for strategy_thread in self._pool:
-                # Check if the thread stored an exception
-                if hasattr(strategy_thread, 'exception') and strategy_thread.exception is not None:
-                    raise strategy_thread.exception
+
+        # Propagate unhandled strategy crashes for both backtesting and live trading
+        # so an unrecoverable crash exits non-zero cleanly (matching _run_pool_once).
+        for strategy_thread in self._pool:
+            if hasattr(strategy_thread, 'exception') and strategy_thread.exception is not None:
+                raise strategy_thread.exception
 
     def _run_pool_once(self):
         for strategy_thread in self._pool:

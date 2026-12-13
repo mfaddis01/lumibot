@@ -46,13 +46,29 @@ interval:
      - Minute and daily
      - Alpaca API key (free accounts include option history from about February 2024)
    * - Prediction contracts
-     - Polymarket
+     - :doc:`Polymarket <brokers.polymarket>`
      - Market price history
-     - Polymarket market identifiers
+     - Polymarket market identifiers (``PolymarketBacktesting``)
    * - Selected YES/NO prediction contracts
-     - Kalshi
+     - :doc:`Kalshi <brokers.kalshi>`
      - Completed minute, hour, or daily candles
-     - Market ticker plus selected outcome; public history needs no trading key
+     - Market ticker plus selected outcome; public history needs no trading key (``KalshiBacktesting``)
+   * - Spot crypto and perpetual futures
+     - :doc:`CCXT <brokers.ccxt>` / :doc:`Perpetuals <backtesting.perpetuals>`
+     - Minute, hour, and daily
+     - Exchange ID (``CcxtBacktesting``; public OHLCV needs no key on most exchanges)
+   * - TopstepX / ProjectX futures
+     - :doc:`ProjectX <brokers.projectx>`
+     - Intraday and daily
+     - ProjectX API credentials (``ProjectXBacktesting``)
+   * - Broker-sourced history (Schwab & more)
+     - :doc:`Broker History <backtesting.broker_history>`
+     - Broker-supported bars
+     - Connected broker credentials (``BrokerHistoryBacktesting`` / ``SchwabHistoryBacktesting``)
+   * - Mixed asset classes in one run
+     - Multi-source routing (``RoutedBacktestingPandas``)
+     - Per-asset provider intervals
+     - JSON map in ``BACKTESTING_DATA_SOURCE`` (see :doc:`backtesting.ibkr`)
 
 Use Yahoo for the simplest free daily-stock example. Use ThetaData when a stock
 or option strategy needs intraday history, and use Pandas when you already own
@@ -116,6 +132,7 @@ When you run a backtest, several important files are generated, each prefixed by
    backtesting.alpaca
    backtesting.perpetuals
    backtesting.broker_history
+   backtesting.webull
    backtesting.tearsheet_html
    backtesting.trades_files
    backtesting.indicators_files
@@ -159,7 +176,7 @@ Other providers may need a paid plan for more history or faster downloads. Check
 How do I pick the data source for a backtest?
 ---------------------------------------------
 
-Pass a data source class in Python, such as ``YahooDataBacktesting``, or set ``BACKTESTING_DATA_SOURCE``. Accepted names include ``yahoo``, ``thetadata``, ``polygon``, ``databento``, ``ibkr``, ``alpaca``, ``ccxt`` and ``polymarket``.
+Pass a data source class in Python, such as ``YahooDataBacktesting``, or set ``BACKTESTING_DATA_SOURCE``. Accepted names include ``yahoo``, ``thetadata``, ``polygon``, ``databento``, ``ibkr``, ``alpaca``, ``ccxt``, ``polymarket``, ``kalshi``, ``projectx``, and ``alpha_vantage``.
 
 When ``BACKTESTING_DATA_SOURCE`` is set, it wins over the class in your code. If you set neither, LumiBot uses ThetaData. See :ref:`Choose your backtest data <backtest-data-source-selection>` for more examples.
 
@@ -179,6 +196,8 @@ Can I backtest crypto?
 ----------------------
 
 Yes. Set ``BACKTESTING_DATA_SOURCE=ccxt`` to use the CCXT crypto backtester, or use Polygon.io, ThetaData or Interactive Brokers when they carry the coins you need. You can also load your own crypto bars with the Pandas backtester.
+
+A backtest window may start before the coin was listed on the exchange. Before the listing there are no prices, so ``get_last_price()`` returns ``None`` and the strategy should skip that day. With the shared bar cache enabled, LumiBot asks the exchange about those pre-listing days once and remembers that it had no candles there, so later days and later runs do not ask again. Candles are never invented for that range.
 
 Can an AI agent run inside a backtest?
 --------------------------------------

@@ -1,19 +1,28 @@
-Tradier
-===================================
+Tradier Options & Stocks API Trading Bot in Python
+==================================================
 
 .. meta::
-   :description: Tradier. This is a guide for using Tradier with the Lumibot library.
+   :description: Build a Tradier API trading bot in Python with LumiBot for stocks and multi-leg options. Connect sandbox paper accounts or live brokerage accounts with full backtesting.
 
 This is a guide for using Tradier with the Lumibot library.
 
 .. include:: _snippets/botspot_mcp_callout.rst
 
+Account balance history
+-----------------------
+
+Call ``broker.get_historical_account_value()["day"]`` to get the account's
+daily equity history from Tradier. The returned DataFrame has an ``equity``
+column indexed by the dates Tradier supplies. UTC midnight encodes each date.
+History depth depends on the brokerage account. Earlier intraday balances and
+cash transactions are separate data from the daily balance series.
+
 Getting Started
 ---------------
 
-To get started, you will need to create a Tradier account and get your Account Number and API Secret. You can do this by visiting the [Tradier website](https://www.tradier.com/).
+To get started, you will need to create a Tradier account and get your Account Number and API Secret. You can do this by visiting the `Tradier website <https://www.tradier.com/>`__.
 
-Once you have an account and you've logged in you can find your Account Number and API Secret by visiting the [API Access page](https://dash.tradier.com/settings/api).
+Once you have an account and you've logged in you can find your Account Number and API Secret by visiting the `API Access page <https://dash.tradier.com/settings/api>`__. For broker-side endpoints and permissions, see the `Tradier API documentation <https://docs.tradier.com/>`__.
 
 .. note::
    **Easy Setup with .env File**

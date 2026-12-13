@@ -69,7 +69,7 @@ def test_every_hand_written_broker_page_is_checked():
     for expected in [
         "brokers", "brokers.all", "brokers.alpaca", "brokers.bitunix", "brokers.ccxt",
         "brokers.ccxt.bitmex", "brokers.crypto", "brokers.data_sources", "brokers.futures",
-        "brokers.interactive_brokers", "brokers.interactive_brokers_legacy", "brokers.polymarket",
+        "brokers.interactive_brokers", "brokers.interactive_brokers_legacy", "brokers.kalshi", "brokers.polymarket",
         "brokers.prediction_markets", "brokers.projectx", "brokers.schwab", "brokers.stocks_options",
         "brokers.options", "brokers.forex",
         "brokers.tradier", "brokers.tradovate",
@@ -153,10 +153,10 @@ def test_broker_index_lists_every_broker_page_and_splits_dex():
     conf = _load_docs_config()
     rows = conf.broker_index_rows(str(DOCSRC))
     docnames = {row[3] for row in rows}
-    assert any(row[0] == "Kalshi" and row[3] == "brokers.prediction_markets" for row in rows)
+    assert any(row[0] == "Kalshi" and row[3] == "brokers.kalshi" for row in rows)
     for page in DOCSRC.glob("brokers.*.rst"):
         if page.stem.startswith("brokers.ccxt.") or page.stem in {
-            "brokers.alpaca", "brokers.bitunix", "brokers.ccxt", "brokers.schwab", "brokers.tradier",
+            "brokers.alpaca", "brokers.bitunix", "brokers.ccxt", "brokers.kalshi", "brokers.schwab", "brokers.tradier",
             "brokers.tradovate", "brokers.projectx", "brokers.polymarket",
             "brokers.interactive_brokers", "brokers.interactive_brokers_legacy",
         }:
@@ -200,7 +200,7 @@ def test_callout_says_free_and_never_paid_plan_required():
     assert "free" in text.lower() and "What BotSpot MCP adds" in text
     assert ".. include:: /_snippets/botspot_mcp_connect.rst" in text
     button = (DOCSRC / "_snippets" / "botspot_mcp_connect.rst").read_text(encoding="utf-8")
-    assert "Connect your AI assistant" in button
+    assert "Connect ChatGPT, Claude or another agent to your broker" in button
     assert "Add custom connector" not in text
     assert "paid plan is required" not in text.lower()
     mcp = (DOCSRC / "botspot_mcp.rst").read_text(encoding="utf-8")

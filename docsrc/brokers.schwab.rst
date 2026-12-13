@@ -1,10 +1,12 @@
-Charles Schwab API Trading with LumiBot
-=======================================
+:seo_title: Charles Schwab API Trading Bot in Python: Stocks, Options & AI Agents (LumiBot)
+
+Charles Schwab API Trading Bot in Python (LumiBot)
+==================================================
 
 .. meta::
-   :description: Connect LumiBot to the Charles Schwab Trader API for equities and options. Configure OAuth, callback URLs, account settings, and paper or live execution.
+   :description: Automate Charles Schwab stocks and options in Python with LumiBot. Step-by-step Trader API OAuth setup, historical backtesting, live execution, and AI trading agents.
 
-Lumibot integrates directly with Charles Schwab's *Trader* API for equities and options.  Everything you need is built-in; no external wrapper is required.
+Lumibot integrates directly with Charles Schwab's *Trader* API for equities and options (see the official `Charles Schwab Developer Portal <https://developer.schwab.com/>`__). Everything you need is built-in; no external wrapper is required.
 
 .. include:: _snippets/botspot_mcp_callout.rst
 
@@ -29,6 +31,13 @@ order state: an already-filled order produces fill evidence, while an
 already-canceled order produces cancellation evidence. Other cancellation
 errors remain visible. Partial fills reported with a cancellation are processed
 before the cancellation callback.
+
+Short sales and time in force: Schwab refuses GTC short sales on
+hard-to-borrow stocks. A stock short sale created without ``time_in_force`` is
+therefore sent as DAY, the same default as Schwab's own trading screens. Pass
+``time_in_force="gtc"`` when a short should rest overnight; an explicit choice
+is always kept. ``order.time_in_force_defaulted`` tells whether the strategy
+chose. See :doc:`common_mistakes`.
 
 Open orders after a restart
 ---------------------------
@@ -64,6 +73,26 @@ capped at 30 seconds. A login alone does not reset the retry delay; a connection
 must remain healthy for at least 60 seconds. This reduces reconnect storms but
 does not remove provider connection or authentication restrictions.
 
+Several bots on one Schwab login
+--------------------------------
+
+Schwab allows **one order stream per login** at a time (streamer error code 12,
+``CLOSE_CONNECTION``). When a second bot, app or notebook signs in with the same
+login, the two would otherwise keep closing each other's stream every few seconds.
+LumiBot stops that fight: when Schwab answers code 12, or after three stream
+sessions in a row end within a minute, the bot
+
+* logs one warning that starts with ``[SchwabLifecycle] account_activity_stream_shared_login``,
+* keeps trading, and checks the status of its own working orders every
+  ``SCHWAB_ORDER_POLL_SECONDS`` (default 2 seconds, never faster than 1 second;
+  no requests when it has no working orders),
+* tries the stream again every 10 minutes, and logs
+  ``account_activity_stream_recovered`` when it gets it back.
+
+What is slower: fills and cancels are seen on the next poll instead of the
+moment Schwab sends them (up to the poll interval later). Bots on separate
+Schwab logins are not affected.
+
 Go directly to :ref:`Schwab prerequisites <schwab-prerequisites>`,
 :ref:`credentials <schwab-environment>`, :ref:`first-time OAuth login
 <schwab-first-login>`, or :ref:`token renewal <schwab-token-lifecycle>`.
@@ -87,9 +116,13 @@ establish complete external-capital coverage for such an account.
 ACH, cash and wire movements retain their signed amount and stable provider
 activity ID. Dividends and interest remain investment income; trade proceeds
 and embedded commissions are not external capital. Exact Schwab bank-sweep and
-cash/margin subaccount-transfer labels remain non-external journals. The separate
-``FED INC TAX WHLD IRA`` entry is external distribution withholding, not an
-investment loss. Unknown journals,
+cash/margin subaccount-transfer labels remain non-external journals. Unambiguous
+pure-currency account-to-account cash journals (such as internal/online cash
+transfers, journaled funds, MoneyLink transfers, and IRA/Roth contributions,
+distributions, rollovers, and conversions) are normalized as external deposits
+or withdrawals, and federal or state IRA tax withholding entries
+(``FED INC TAX WHLD IRA``, ``STATE INC TAX WHLD IRA``, ``ST INC TAX WHLD IRA``)
+are classified as external tax outflows, not investment losses. Unknown journals,
 in-kind transfers, currency conversions, explicit correction/unknown activity
 actions and non-final transaction statuses
 raise an explicit error rather than fabricating a zero cash flow.
@@ -164,6 +197,13 @@ Token life-cycle
 * Lumibot automatically refreshes the token every ~25 min and rewrites ``token.json``.
 * Refresh tokens expire seven days after creation, or earlier if authorization is
   revoked. Access-token refresh does not guarantee an indefinitely renewable login.
+* If Schwab rejects the access token mid-run (HTTP 401) while LumiBot manages
+  the refresh itself, LumiBot refreshes the token once and repeats that request
+  once. If the refresh fails, or the repeated request is rejected again, the 401
+  is returned to the caller as before and an error is logged. There is no loop.
+  When refresh is managed outside LumiBot (``LUMIBOT_OAUTH_REFRESH_MODE=external``),
+  a 401 re-applies the saved token file once and repeats the request once;
+  LumiBot never calls the Schwab refresh endpoint in that mode.
 * On expiry or revocation, complete the normal browser authorization again.
 * Login and refresh save the token with mode ``600`` through an atomic file
   replacement. Failed input, metadata preparation or persistence preserves the
@@ -322,6 +362,16 @@ quantity, multiplier)`` receives the newly observed fill delta in ``quantity``;
 it is not cumulative across callbacks. A later ``on_filled_order`` receives the
 remaining fill delta and must share the same idempotency state.
 
+Schwab keeps a partly executed order ``WORKING`` and reports its executions
+beside it. LumiBot shows such an order as partially filled while it is still
+open: ``order.status`` is ``partial_fill``, ``order.filled_quantity`` is the
+quantity executed so far, ``order.get_fill_price()`` is the average price so
+far, and ``on_partially_filled_order`` runs once for each new executed amount
+with that amount's own price. Seeing the same execution again (a stream wake,
+then a REST read) runs nothing. ``on_filled_order`` runs exactly once, with the
+last remaining amount, when Schwab reports ``FILLED``. A hedge sized from the
+fill can therefore follow each partial fill instead of waiting for the end.
+
 LumiBot uses Schwab account-activity WebSocket messages to wake exact reads of
 locally tracked active orders. REST snapshots and stream-triggered observations
 feed one serialized transition reducer, including after login or reconnect. A
@@ -351,6 +401,179 @@ When Schwab returns HTTP 429, LumiBot honors ``Retry-After`` when present and
 otherwise applies bounded exponential backoff with jitter for that endpoint
 family. A throttled read returns no new observation and never converts the
 tracked order to a terminal status.
+
+The same wait applies to order submits and to every market-data request.
+Quotes, option chains (``get_chains`` and ``get_chain_full_info``) and price
+history share one market-data wait: a 429 on any of them pauses all of them.
+``Retry-After`` may be a number of seconds or an HTTP date; LumiBot waits at
+least 0.25 seconds and at most 60 seconds. Until the wait ends:
+
+* ``get_quote`` returns ``None`` and ``get_quotes`` raises ``ConnectionError``
+  saying how many seconds remain. No request is sent and no quote is invented.
+* A submitted order is not sent. It goes to the error state with the message
+  "Schwab rate limit (HTTP 429) still in effect; nothing was sent. Retry after
+  N seconds." It is never dropped silently, so the strategy can decide when to
+  submit again.
+
+A strategy that loops every second therefore sends at most one request per
+wait window instead of one per loop.
+
+``get_chains`` returns ``{}``, ``get_chain_full_info`` raises
+``ConnectionError`` and ``get_historical_prices`` returns ``None`` during the
+wait, each without a request. ``get_last_prices`` asks for all assets in one
+quote request per 50 symbols (a 20-stock and 20-option scan is 1 request, not
+40). A rate-limited batch is never split into one request per symbol: every
+price in it is ``None`` and the error is logged. The options helper treats a
+rate-limited batch of strike quotes the same way.
+
+Fewer requests for scanners
+---------------------------
+
+A scanner that reads quotes, orders and option chains on every pass no longer
+pays one Schwab request for each of them. Measured on a real Schwab account with
+an unchanged 5-symbol scanner: 18 requests and 10.5 seconds per pass before, 1
+request and 0.3 seconds after; 20 symbols: 3 requests and 2.2 seconds per pass.
+
+* **Quotes asked for together.** At the start of each live iteration LumiBot asks
+  Schwab in one request (up to 250 symbols) for every stock and option the
+  strategy quoted in its last two iterations. ``get_quote`` and ``get_quotes``
+  then answer from memory while the quote is younger than
+  ``LUMIBOT_QUOTE_MAX_AGE`` seconds (default ``1``) and set
+  ``quote.cache_age_seconds`` so you can see how old it is. A missing quote is
+  never remembered. ``LUMIBOT_QUOTE_MAX_AGE=0`` asks for every quote separately.
+* **Option chains kept for 15 minutes.** ``get_chains`` (expirations and strikes,
+  no prices) is fetched once per underlying per ``LUMIBOT_CHAINS_CACHE_SECONDS``
+  (default ``900``; ``0`` fetches every call). Every call gets its own copy, and
+  after 4:00 PM New York time today's expiration is removed from a kept chain.
+* **No order list or account read while nothing can change.** LumiBot skips the
+  order-list and account reads before an iteration (and the order list on
+  ``get_orders()``) only when all of these hold: no order is unknown or still
+  working; nothing was submitted, changed, canceled or filled and the account
+  stream reported nothing since the last good reads; no order was canceled,
+  rejected or expired in the last 2 minutes (a late fill can still come); no
+  submit in the last 5 minutes ended without a Schwab order id (a timeout can mean
+  the order is live); and the last good read is under
+  ``LUMIBOT_IDLE_SYNC_MAX_AGE`` seconds old (default ``30``; ``0`` always reads).
+  Before any submit or modify that follows a skipped read, the order list,
+  positions and cash are read first. Your own ``get_position``,
+  ``get_positions`` and ``get_cash`` calls read Schwab (only the sync before
+  each iteration is skipped), so a sale by hand, an assignment or a dividend is
+  seen even while the account stream is down. ``max_age=0`` also skips the
+  1 second account-read reuse. ``max_age=0`` on
+  ``get_order``, ``get_orders``, ``get_position`` and ``get_positions`` always
+  reads. An order placed by hand on another screen is seen at the latest after
+  that maximum age (sooner when the account stream reports it).
+* **A submit that timed out is found again.** If Schwab took an order but its
+  answer never arrived (timeout, server error, missing order id), LumiBot keeps
+  reading the order list for 5 minutes and re-attaches the Schwab order that
+  matches it exactly: same asset, side, quantity, order type, limit and stop
+  price and time in force, working or filled, entered between 5 seconds before
+  the submit started and 5 seconds after it ended. An order with no entry time,
+  a canceled or rejected order, or a person's identical order placed later is
+  never re-attached. From then on it
+  has its Schwab id: fills, cancels and callbacks work. If two Schwab orders
+  match, LumiBot does not guess: it logs an error naming both, keeps reading and
+  sends nothing. LumiBot never resends a submit by itself; a strategy that
+  retries after an error should first check ``get_orders(max_age=0)``.
+* **An error on submit does not always mean no order.** When Schwab accepts a
+  submit but returns no order id, or the reply times out, LumiBot reports the
+  order as an error (``on_error_order``), but the order may still be live at
+  Schwab. LumiBot re-attaches it if exactly one matching Schwab order appears
+  within the 5 minute watch window above. Do not resubmit from
+  ``on_error_order`` without first checking ``get_orders(max_age=0)``, or you
+  can end up with two live orders.
+
+.. code-block:: python
+
+   class Scanner(Strategy):
+       def on_trading_iteration(self):
+           for symbol in self.parameters["symbols"]:
+               quote = self.get_quote(Asset(symbol))  # one request per pass, not per symbol
+               # quote.cache_age_seconds says how old it is (0 when just fetched)
+
+For a whole list at once, ``get_quotes`` is still the most direct call.
+
+Several bots on one Schwab app share Schwab's limit of about 120 requests per
+minute. A scanner with a 1-second ``sleeptime`` still asks for its quotes once per
+second (about 60 requests a minute), so more than one such bot per app needs a
+longer ``sleeptime`` or ``LUMIBOT_QUOTE_MAX_AGE``. Streaming quotes, which would
+need no quote requests once subscribed, are the next step and not built yet.
+
+Speed summary in the logs
+-------------------------
+
+Every minute a live strategy logs one line that starts with ``[SpeedSummary]``:
+seconds per trading iteration, Schwab requests per minute (and seconds spent
+waiting for the request budget), and how many milliseconds each order step took:
+submit to Schwab's answer, submit to the fill being seen, fill to your
+``on_filled_order``, and fill to your next order. A ``[QuoteCache]`` line says how
+many quotes were served from memory and the oldest age served. Read them to see
+where the time goes before changing a strategy. ``LUMIBOT_SPEED_SUMMARY_SECONDS``
+sets the interval (``0`` turns it off).
+
+Faster reaction to fills
+------------------------
+
+* **Next iteration right after a fill (opt-in).** Set
+  ``wake_iteration_on_fill = True`` on the strategy class and, when an order fills
+  and no iteration is running, LumiBot runs the next iteration at once instead of
+  waiting out ``sleeptime``. It is off by default because a strategy that places an
+  order in every iteration (a daily or DCA strategy) would place it again. Partial
+  fills wake only with ``wake_iteration_on_partial_fill = True``. A running
+  iteration is never interrupted, and a fill that arrives while an iteration is
+  running does not wake the next one: that iteration starts after ``sleeptime`` as
+  usual. Time-critical orders such as a hedge are best sent from
+  ``on_filled_order`` (or ``on_partially_filled_order``) itself.
+* **Filled orders are final.** ``get_order(id)`` and ``get_orders(identifiers=[...])``
+  return an order that is already completely filled without asking Schwab again.
+  Canceled and rejected orders are still refreshed, because a late fill can arrive.
+* **How fresh is a status?** Every order has ``status_updated_at`` (UTC time its
+  status really changed), ``status_checked_at`` (UTC time a Schwab read last
+  confirmed it) and ``status_source`` (``"rest"`` once Schwab reported it). Check
+  them before acting on a status that matters, for example before sizing a hedge.
+
+Request budget per process
+--------------------------
+
+LumiBot also paces itself so it does not reach Schwab's limit in the first
+place. Each Schwab client keeps a per-minute budget shared by the broker and
+its data source:
+
+* ``SCHWAB_REQUESTS_PER_MINUTE`` (default ``100``): total requests this process
+  may send per minute. ``0`` turns pacing off.
+* ``SCHWAB_ORDER_RESERVED_REQUESTS_PER_MINUTE`` (default ``20``): part of the
+  budget that only order traffic may use. Order sends, replaces, cancels and
+  order reads are never refused by the budget; at worst they wait for the next
+  token. Quote polling can never use the reserve, so it cannot starve orders.
+* ``SCHWAB_MARKET_DATA_MAX_WAIT_SECONDS`` (default ``2``): how long a
+  market-data request waits for budget before it fails with a
+  ``RateLimitedError`` (a ``ConnectionError``) saying when to retry. Account and
+  position reads wait up to 30 seconds.
+
+The same keys may be passed in the broker config, which wins over the
+environment. When one Schwab developer app is shared by several bots or
+accounts, give each process a share, for example 120 divided by the number of
+processes that run at once.
+
+Is the limit per app or per account?
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Schwab's own Trader API pages are behind the developer-portal login and do not
+state this publicly. What public sources say (checked 2026-11-22):
+
+* schwab-py's setup guide calls the Order Limit "the number of order-related
+  requests your app will be permitted to place each minute" and recommends 120:
+  https://schwab-py.readthedocs.io/en/latest/getting-started.html#order-limit
+* Some third-party write-ups describe it as a per-account order throttle,
+  configurable from 0 to 120 per minute:
+  https://mylinedchart.com/resources/articles/schwab-api-rate-limits-and-token-expiry
+* Market data is widely reported at about 120 requests per minute, for example
+  https://wealth-lab.com/Discussion/11228
+
+The sources disagree and none is Schwab itself, so LumiBot assumes the
+stricter case: the limit belongs to the app and every bot or account using that
+app shares it. Size ``SCHWAB_REQUESTS_PER_MINUTE`` for that case unless Schwab
+confirms per-account limits for your app.
 
 An authorized local sample of 16 successful cancel HTTP responses ranged from
 228 ms to 444 ms, with a 302.5 ms median and 444 ms 95th percentile. This small
@@ -667,49 +890,49 @@ Frequently asked questions
 --------------------------
 
 Does Charles Schwab have an API for trading?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Yes. Schwab offers the Trader API through the `Schwab Developer Portal <https://developer.schwab.com/>`__. You need a Schwab brokerage account and an app that Schwab approves for the Trader API.
 
 LumiBot connects to that API directly, so your Python strategy can read prices and place stock, ETF and option orders in your Schwab account.
 
 Can I run an automated or AI trading bot on my Schwab account?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Yes, with LumiBot. LumiBot is an open-source Python library, not a Schwab product. You write a strategy, and LumiBot sends its orders through Schwab's Trader API.
 
 Strategies can use plain rules or AI agents. See :doc:`agents` for AI agent strategies.
 
 How do I get a Schwab API key?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Register on the `Schwab Developer Portal <https://developer.schwab.com/>`__, create an app, request the Trader API product, and enter an HTTPS callback URL. After Schwab approves the app, copy the App Key and App Secret from the app details.
 
 Approval is manual and can take a few days. Wait until the app is fully ready before you try to log in.
 
 What environment variables does LumiBot use for Schwab?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Set ``SCHWAB_APP_KEY``, ``SCHWAB_APP_SECRET``, ``SCHWAB_ACCOUNT_NUMBER`` and ``SCHWAB_BACKEND_CALLBACK_URL``. ``SCHWAB_TOKEN`` is optional and only helps the first start on a server with no browser.
 
 Add ``TRADING_BROKER=schwab`` if keys for other brokers are also set.
 
 What is the Schwab API rate limit?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Each Schwab developer app has an order limit. It is the number of place, cancel and replace requests the app may send per minute, and you set it on your app.
 
 Schwab may answer with HTTP 429 when you send too many requests. Wait for the time in ``Retry-After`` if it is given, or back off and try again. Do not assume one fixed limit for data requests.
 
 Can I paper trade with the Schwab API in LumiBot?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The LumiBot Schwab broker has no paper trading setting. It trades the account in ``SCHWAB_ACCOUNT_NUMBER``.
 
 To try a strategy without risking money, run a backtest first. See :doc:`backtesting`.
 
 How often do I need to log in to Schwab again?
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Access tokens last about 30 minutes, and LumiBot refreshes them for you. Refresh tokens expire 7 days after they are created, or sooner if access is revoked.
 

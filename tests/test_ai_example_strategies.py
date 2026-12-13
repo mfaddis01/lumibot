@@ -56,6 +56,18 @@ REBUILT = {
     "ai_trading_team_bull_bear_leveraged_etf.py": (
         "AITradingTeamBullBearLeveragedETFStrategy", ["researcher", "bull", "bear", "trader"], set()
     ),
+    "ai_diamonds_in_the_rough.py": (
+        "DiamondsInTheRoughStrategy", ["researcher", "trader"], {"researcher"}
+    ),
+    "ai_weekly_investor_views_vidiq.py": (
+        "WeeklyInvestorViewsVidIQStrategy", ["researcher", "trader"], {"researcher"}
+    ),
+    "ai_model_arena.py": (
+        "AIModelArenaStrategy", ["researcher", "trader"], {"researcher"}
+    ),
+    "ai_kalshi_prediction_bot.py": (
+        "KalshiAIPredictionBot", ["researcher", "trader"], {"researcher"}
+    ),
 }
 # Older one-agent demos, rebuilt 2026-09-29 on LumiBot's generic tools (they
 # used to hand-write their own FRED, price, and news tools with requests).
@@ -99,13 +111,26 @@ def _created_agents(name: str) -> list[dict]:
     return agents
 
 
+# External remote MCP server examples use LumiBot's built-in MCPServer client
+# rather than hand-written custom Python tools.
+MCP_SERVER_EXAMPLES = {"ai_weekly_investor_views_vidiq.py"}
+
+
 def test_no_ai_example_writes_its_own_tools():
     # Rob, 2026-09-29: examples show off LumiBot's generic tools. A tool written
     # for one example (or one website) is never allowed, in the example or in core.
     for path in [*EXAMPLES.glob("ai_*.py"), *EXAMPLES.glob("agent_*.py")]:
         source = path.read_text()
-        for banned in ("@agent_tool", "agent_tool(", "import requests", "tools=[", "mcp_servers="):
+        banned_tokens = ("@agent_tool", "agent_tool(", "import requests")
+        if path.name not in MCP_SERVER_EXAMPLES:
+            banned_tokens = (*banned_tokens, "mcp_servers=")
+        for banned in banned_tokens:
             assert banned not in source, (path.name, banned)
+        # Ban custom tools=[...] keyword arguments (without colliding with MCPServer's exposed_tools=[...]).
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    assert kw.arg != "tools", (path.name, "tools=")
 
 
 def test_no_ai_example_imports_example_helpers():
@@ -132,8 +157,13 @@ def test_rebuilt_example_imports_only_lumibot_and_keeps_runtime_wiring(name):
                 assert {alias.name for alias in node.names} == {"TradingFee"}, (name, node.names)
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
-    assert modules <= {"datetime", "lumibot.strategies", "lumibot.backtesting", "lumibot.credentials",
-                       "lumibot.entities"}, (name, modules)
+    allowed_modules = {
+        "datetime", "lumibot.strategies", "lumibot.backtesting", "lumibot.credentials",
+        "lumibot.entities",
+    }
+    if name in MCP_SERVER_EXAMPLES:
+        allowed_modules.add("lumibot.components.agents")
+    assert modules <= allowed_modules, (name, modules)
     for banned in ("rules_path", "os.environ", "budget=", "run_cycle", "interpreter"):
         assert banned not in source, (name, banned)
 
@@ -197,7 +227,8 @@ def test_rebuilt_example_ends_with_the_standard_main_block(name):
     main = source[source.index('if __name__ == "__main__":'):]
     templates = (STANDARD_MAIN, STANDARD_MAIN_WITH_CONTRACT_FEES)
     assert any(main == template.format(source=ds, cls=cls)
-               for template in templates for ds in ("YahooDataBacktesting", "AlpacaBacktesting")), main
+               for template in templates
+               for ds in ("YahooDataBacktesting", "AlpacaBacktesting", "KalshiBacktesting")), main
 
 
 # Prompts are plain English a non-technical trader could write. LumiBot's
@@ -344,3 +375,528 @@ def test_pelosi_bots_run_both_agents_every_day_with_no_python_gate(name):
             del type(strategy).agents
         assert [call[0] for call in calls] == ["researcher", "trader"]
         assert answer in calls[1][1].values(), "the trader gets the research"
+
+
+def test_diamonds_in_the_rough_has_zero_hardcoded_ticker_universe():
+    source = (EXAMPLES / "ai_diamonds_in_the_rough.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    # No module-level or class-level hardcoded ticker lists/tuples/sets.
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            string_items = [
+                elt.value for elt in node.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+            assert not any(len(item) <= 5 and item.isupper() and item.isalpha() for item in string_items), string_items
+    assert "UNIVERSE" not in source
+    assert "5 to 10" in source
+    assert "20%" in source
+
+
+def test_fast_decision_crypto_futures_bot_uses_decide_and_supports_crypto_and_futures():
+    import pandas as pd
+    from lumibot.entities import Asset
+    from lumibot.example_strategies.ai_fast_decision_crypto_futures_bot import FastDecisionCryptoFuturesBot
+
+    closes = [100.0 + i * 0.5 for i in range(30)]
+    fake_bars = SimpleNamespace(df=pd.DataFrame({"close": closes}))
+
+    for asset_type, symbol, expected_type in (
+        ("crypto", "BTC", Asset.AssetType.CRYPTO),
+        ("cont_future", "MNQ", Asset.AssetType.CONT_FUTURE),
+    ):
+        strategy = object.__new__(FastDecisionCryptoFuturesBot)
+        strategy.__dict__["parameters"] = {
+            **FastDecisionCryptoFuturesBot.parameters,
+            "symbol": symbol,
+            "asset_type": asset_type,
+        }
+        decide_calls = []
+        orders = []
+
+        class _DecisionResult:
+            def choice(self, name):
+                return "BUY" if name == "action" else None
+
+            def probability(self, name):
+                return 0.82 if name == "high_conviction" else 0.0
+
+        class _FastAgents:
+            def decide(self, **kwargs):
+                decide_calls.append(kwargs)
+                return _DecisionResult()
+
+        strategy._agents_for_test = _FastAgents()
+        strategy.get_historical_prices = lambda asset, length, timestep, quote=None: fake_bars
+        strategy.get_position = lambda asset: None
+        strategy.log_message = lambda *args, **kwargs: None
+        strategy.create_order = lambda asset, qty, side, **kwargs: (asset, qty, side, kwargs)
+        strategy.submit_order = lambda order: orders.append(order)
+        type(strategy).agents = property(lambda self: self._agents_for_test)
+        type(strategy).cash = property(lambda self: 10000.0)
+        try:
+            strategy.on_trading_iteration()
+        finally:
+            del type(strategy).agents
+            del type(strategy).cash
+
+        assert len(decide_calls) == 1
+        assert decide_calls[0]["model"] == "openai/gpt-6-luna"
+        assert len(orders) == 1
+        assert orders[0][0].symbol == symbol
+        assert orders[0][0].asset_type == expected_type
+        assert orders[0][2] == "buy"
+
+
+def test_fast_decision_topstepx_futures_bot_uses_decide_for_es_and_nq():
+    import pandas as pd
+    from lumibot.entities import Asset
+    from lumibot.example_strategies.ai_fast_decision_topstepx_futures_bot import FastDecisionTopstepXFuturesBot
+
+    closes = [6000.0 + i * 1.25 for i in range(30)]
+    fake_bars = SimpleNamespace(
+        df=pd.DataFrame(
+            {
+                "close": closes,
+                "high": [c + 1.0 for c in closes],
+                "low": [c - 1.0 for c in closes],
+            }
+        )
+    )
+
+    for symbol, chosen_action, expected_side in (("ES", "BUY", "buy"), ("NQ", "SHORT", "sell")):
+        strategy = object.__new__(FastDecisionTopstepXFuturesBot)
+        strategy.__dict__["parameters"] = {
+            **FastDecisionTopstepXFuturesBot.parameters,
+            "symbol": symbol,
+        }
+        decide_calls = []
+        orders = []
+
+        class _DecisionResult:
+            def choice(self, name):
+                return chosen_action if name == "action" else None
+
+            def probability(self, name):
+                return 0.84 if name == "high_conviction" else 0.0
+
+            def score(self, name):
+                return 0.85 if name == "trend_strength" else 0.0
+
+        class _FastAgents:
+            def decide(self, **kwargs):
+                decide_calls.append(kwargs)
+                return _DecisionResult()
+
+        strategy._agents_for_test = _FastAgents()
+        strategy.get_historical_prices = lambda asset, length, timestep: fake_bars
+        strategy.get_position = lambda asset: None
+        strategy.log_message = lambda *args, **kwargs: None
+        strategy.create_order = lambda asset, qty, side, **kwargs: (asset, qty, side, kwargs)
+        strategy.submit_order = lambda order: orders.append(order)
+        type(strategy).agents = property(lambda self: self._agents_for_test)
+        try:
+            strategy.on_trading_iteration()
+        finally:
+            del type(strategy).agents
+
+        assert len(decide_calls) == 1
+        assert decide_calls[0]["model"] == "openai/gpt-6-luna"
+        assert {q["type"] for q in decide_calls[0]["questions"]} == {"choice", "predicate", "score"}
+        assert len(orders) == 1
+        assert orders[0][0].symbol == symbol
+        assert orders[0][0].asset_type == Asset.AssetType.CONT_FUTURE
+        assert orders[0][1] == 1
+        assert orders[0][2] == expected_side
+
+
+def test_fast_decision_crypto_and_topstepx_prefilter_skips_quiet_bars_and_enforces_cooldown():
+    import pandas as pd
+    from lumibot.example_strategies.ai_fast_decision_crypto_futures_bot import FastDecisionCryptoFuturesBot
+    from lumibot.example_strategies.ai_fast_decision_topstepx_futures_bot import FastDecisionTopstepXFuturesBot
+
+    flat_closes = [100.0] * 30
+    flat_bars = SimpleNamespace(df=pd.DataFrame({"close": flat_closes, "high": [100.5] * 30, "low": [99.5] * 30}))
+
+    for cls in (FastDecisionCryptoFuturesBot, FastDecisionTopstepXFuturesBot):
+        strategy = object.__new__(cls)
+        strategy.__dict__["parameters"] = dict(cls.parameters)
+        decide_calls = []
+
+        class _FastAgents:
+            def decide(self, **kwargs):
+                decide_calls.append(kwargs)
+                raise AssertionError("Pre-filter should have skipped quiet flat bar")
+
+        strategy._agents_for_test = _FastAgents()
+        strategy.get_historical_prices = lambda *args, **kwargs: flat_bars
+        strategy.get_position = lambda asset: None
+        strategy.log_message = lambda *args, **kwargs: None
+        type(strategy).agents = property(lambda self: self._agents_for_test)
+        try:
+            strategy.on_trading_iteration()
+        finally:
+            del type(strategy).agents
+        assert decide_calls == []
+
+
+def test_fast_decision_stock_momentum_bot_prefilter_score_sizing_and_stop_loss():
+    import pandas as pd
+    from lumibot.example_strategies.ai_fast_decision_stock_momentum_bot import FastDecisionStockMomentumBot
+
+    # Realistic oscillating uptrend with a breakout close (RSI ~60-68, not 100)
+    closes = [100.0 + i * 0.25 + (0.6 if i % 2 == 0 else -0.4) for i in range(39)] + [112.0]
+    bars = SimpleNamespace(df=pd.DataFrame({"close": closes}))
+    strategy = object.__new__(FastDecisionStockMomentumBot)
+    strategy.__dict__["parameters"] = dict(FastDecisionStockMomentumBot.parameters)
+    decide_calls = []
+    orders = []
+
+    class _Res:
+        def choice(self, name):
+            return "BUY"
+
+        def probability(self, name):
+            return 0.85
+
+        def score(self, name):
+            return 1.6
+
+    class _FastAgents:
+        def decide(self, **kwargs):
+            decide_calls.append(kwargs)
+            return _Res()
+
+    strategy._agents_for_test = _FastAgents()
+    strategy.get_historical_prices = lambda *args, **kwargs: bars
+    strategy.get_position = lambda asset: None
+    strategy.log_message = lambda *args, **kwargs: None
+    strategy.create_order = lambda asset, qty, side, **kwargs: (asset, qty, side)
+    strategy.submit_order = lambda order: orders.append(order)
+    type(strategy).agents = property(lambda self: self._agents_for_test)
+    type(strategy).cash = property(lambda self: 10000.0)
+    try:
+        strategy.on_trading_iteration()
+        # Next bar is inside cooldown_bars=2 -> zero extra decide() calls
+        strategy.on_trading_iteration()
+    finally:
+        del type(strategy).agents
+        del type(strategy).cash
+
+    assert len(decide_calls) == 1
+    assert len(orders) == 1
+    assert orders[0][0].symbol == "SPY"
+    assert orders[0][2] == "buy"
+    assert orders[0][1] > 0
+
+
+def test_fast_decision_options_credit_spread_bot_gates_with_decide():
+    from datetime import date
+    import pandas as pd
+    from lumibot.example_strategies.ai_fast_decision_options_credit_spread_bot import FastDecisionOptionsCreditSpreadBot
+
+    closes = [500.0 + i * 0.5 for i in range(25)]
+    bars = SimpleNamespace(df=pd.DataFrame({"close": closes}))
+    strategy = object.__new__(FastDecisionOptionsCreditSpreadBot)
+    strategy.__dict__["parameters"] = dict(FastDecisionOptionsCreditSpreadBot.parameters)
+    decide_calls = []
+    executed = []
+
+    class _FakeHelper:
+        def get_expiration_on_or_after_date(self, *args, **kwargs):
+            return date(2026, 7, 17)
+
+        def find_strike_for_delta(self, *args, **kwargs):
+            return 490.0
+
+        def build_put_vertical_spread_orders(self, underlying, expiry, short_s, long_s, qty):
+            return [SimpleNamespace(asset=underlying, quantity=qty, side="sell"), SimpleNamespace(asset=underlying, quantity=qty, side="buy")]
+
+        def calculate_multileg_limit_price(self, orders, limit_type):
+            return 1.25
+
+        def execute_orders(self, orders, limit_type=None):
+            executed.append((orders, limit_type))
+            return True
+
+    class _Res:
+        def choice(self, name):
+            return "SELL_SPREAD"
+
+        def probability(self, name):
+            return 0.80
+
+        def score(self, name):
+            return 1.4
+
+    class _FastAgents:
+        def decide(self, **kwargs):
+            decide_calls.append(kwargs)
+            return _Res()
+
+    strategy.options_helper = _FakeHelper()
+    strategy._agents_for_test = _FastAgents()
+    strategy.get_datetime = lambda: datetime(2026, 6, 15, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+    strategy.get_historical_prices = lambda *args, **kwargs: bars
+    strategy.get_chains = lambda asset: {"Chains": {"PUT": {"2026-07-17": [485.0, 490.0]}}}
+    strategy.log_message = lambda *args, **kwargs: None
+    type(strategy).agents = property(lambda self: self._agents_for_test)
+    try:
+        strategy.on_trading_iteration()
+    finally:
+        del type(strategy).agents
+
+    assert len(decide_calls) == 1
+    assert len(executed) == 1
+    assert executed[0][1] == "mid"
+
+
+def test_fast_decision_news_catalyst_bot_clamps_future_news_and_deduplicates(monkeypatch):
+    import httpx
+    import pandas as pd
+    from lumibot.example_strategies.ai_fast_decision_news_catalyst_bot import FastDecisionNewsCatalystBot
+
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_API_SECRET", "test-secret")
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        return httpx.Response(
+            200,
+            json={
+                "news": [
+                    {"id": "past-1", "created_at": "2026-06-15T13:00:00Z", "headline": "NVDA beats guidance", "summary": "Strong datacenter demand"},
+                    {"id": "future-1", "created_at": "2026-06-15T20:00:00Z", "headline": "Future leak headline", "summary": "Should be clamped"},
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    closes = [120.0 + i * 0.5 for i in range(25)]
+    bars = SimpleNamespace(df=pd.DataFrame({"close": closes}))
+    strategy = object.__new__(FastDecisionNewsCatalystBot)
+    strategy.__dict__["parameters"] = dict(FastDecisionNewsCatalystBot.parameters)
+    decide_calls = []
+    orders = []
+
+    class _Res:
+        def choice(self, name):
+            return "BUY"
+
+        def probability(self, name):
+            return 0.88
+
+        def score(self, name):
+            return 1.7
+
+    class _FastAgents:
+        def decide(self, **kwargs):
+            decide_calls.append(kwargs)
+            return _Res()
+
+    strategy._agents_for_test = _FastAgents()
+    strategy.get_datetime = lambda: datetime(2026, 6, 15, 14, 0, tzinfo=ZoneInfo("UTC"))
+    strategy.get_historical_prices = lambda *args, **kwargs: bars
+    strategy.get_position = lambda asset: None
+    strategy.log_message = lambda *args, **kwargs: None
+    strategy.create_order = lambda asset, qty, side, **kwargs: (asset, qty, side)
+    strategy.submit_order = lambda order: orders.append(order)
+    type(strategy).agents = property(lambda self: self._agents_for_test)
+    type(strategy).cash = property(lambda self: 10000.0)
+    try:
+        strategy.on_trading_iteration()
+        # Second call sees only already-processed headline -> zero extra decide() calls
+        strategy.on_trading_iteration()
+    finally:
+        del type(strategy).agents
+        del type(strategy).cash
+
+    assert len(decide_calls) == 1
+    sent_headlines = decide_calls[0]["evidence"]["fresh_headlines"]
+    assert [h["headline"] for h in sent_headlines] == ["NVDA beats guidance"]
+    assert len(orders) == 1
+    assert orders[0][2] == "buy"
+
+
+def test_fast_decision_hybrid_agent_gate_bot_only_wakes_team_on_escalation():
+    import pandas as pd
+    from lumibot.example_strategies.ai_fast_decision_hybrid_agent_gate_bot import FastDecisionHybridAgentGateBot
+
+    closes = [500.0 + i * 1.0 for i in range(30)]
+    bars = SimpleNamespace(df=pd.DataFrame({"close": closes}))
+
+    for route, prob, urgency, expect_team in (
+        ("STAY_QUIET", 0.25, 0.2, False),
+        ("ESCALATE_LONG", 0.85, 1.6, True),
+    ):
+        strategy = object.__new__(FastDecisionHybridAgentGateBot)
+        strategy.__dict__["parameters"] = dict(FastDecisionHybridAgentGateBot.parameters)
+        team_calls = []
+
+        class _GateRes:
+            def choice(self, name):
+                return route
+
+            def probability(self, name):
+                return prob
+
+            def score(self, name):
+                return urgency
+
+        class _HybridAgents:
+            def decide(self, **kwargs):
+                return _GateRes()
+
+            def __getitem__(self, name):
+                return SimpleNamespace(
+                    run=lambda task_prompt="", context=None: (
+                        team_calls.append((name, dict(context or {}))) or SimpleNamespace(summary=f"{name} brief")
+                    )
+                )
+
+        strategy._agents_for_test = _HybridAgents()
+        strategy.get_datetime = lambda: datetime(2026, 6, 15, 11, 0, tzinfo=ZoneInfo("America/New_York"))
+        strategy.get_historical_prices = lambda *args, **kwargs: bars
+        strategy.get_position = lambda asset: None
+        strategy.log_message = lambda *args, **kwargs: None
+        type(strategy).agents = property(lambda self: self._agents_for_test)
+        try:
+            strategy.on_trading_iteration()
+        finally:
+            del type(strategy).agents
+
+        if expect_team:
+            assert [name for name, _ in team_calls] == ["analyst", "trader"]
+            assert team_calls[1][1]["analyst_brief"] == "analyst brief"
+            assert team_calls[1][1]["decision_gate"]["route"] == "ESCALATE_LONG"
+        else:
+            assert team_calls == []
+
+
+def test_fast_decision_kalshi_prediction_market_bot_evaluates_edge_clarity_and_cooldown():
+    from lumibot.entities import Asset
+    from lumibot.example_strategies.ai_fast_decision_kalshi_prediction_market_bot import (
+        FastDecisionKalshiPredictionMarketBot,
+    )
+
+    ticker = "KXHIGHNY-26DEC08-T60"
+    strategy = object.__new__(FastDecisionKalshiPredictionMarketBot)
+    strategy.__dict__["parameters"] = {
+        **FastDecisionKalshiPredictionMarketBot.parameters,
+        "tickers": [ticker],
+        "max_bet_usd": 20.0,
+        "min_edge": 0.08,
+        "min_clarity": 1.2,
+        "min_odds_move": 0.04,
+        "cooldown_bars": 4,
+    }
+    decide_calls = []
+    orders = []
+    lines = []
+    markers = []
+    quote_state = {"yes_bid": 0.44, "yes_ask": 0.46, "no_ask": 0.56}
+    decision_state = {"prob": 0.62, "clarity": 1.8, "action": "BUY_YES"}
+
+    class _Res:
+        def probability(self, name):
+            assert name == "yes_true_prob"
+            return decision_state["prob"]
+
+        def score(self, name):
+            assert name == "resolution_clarity"
+            return decision_state["clarity"]
+
+        def choice(self, name):
+            assert name == "action"
+            return decision_state["action"]
+
+    class _FastAgents:
+        def decide(self, **kwargs):
+            decide_calls.append(kwargs)
+            return _Res()
+
+    class _FakeDS:
+        def get_market_metadata(self, asset):
+            return {"title": "NYC high temp above 60F", "rules_primary": "NWS Central Park daily high."}
+
+    strategy._agents_for_test = _FastAgents()
+    strategy.data_source = _FakeDS()
+    strategy._chart_lines_list = []
+    strategy._chart_markers_list = []
+    strategy.get_datetime = lambda: datetime(2026, 12, 8, 15, 0, tzinfo=ZoneInfo("UTC"))
+    strategy.get_position = lambda asset: None
+    quote_calls = []
+    strategy.get_quote = lambda asset: (
+        quote_calls.append(asset.outcome)
+        or (
+            SimpleNamespace(bid=quote_state["yes_bid"], ask=quote_state["yes_ask"], price=quote_state["yes_ask"])
+            if asset.outcome == "yes"
+            else SimpleNamespace(bid=None, ask=quote_state["no_ask"], price=quote_state["no_ask"])
+        )
+    )
+    strategy.add_line = lambda name, value, **kwargs: lines.append((name, value, kwargs))
+    strategy.add_marker = lambda name, **kwargs: markers.append((name, kwargs))
+    strategy.log_message = lambda *args, **kwargs: None
+    strategy.create_order = lambda asset, qty, side, **kwargs: (asset, qty, side, kwargs)
+    strategy.submit_order = lambda order: orders.append(order)
+    type(strategy).agents = property(lambda self: self._agents_for_test)
+    type(strategy).cash = property(lambda self: 100.0)
+    try:
+        # Bar 1: first evaluation wakes decide(), trades BUY_YES, plots implied + model lines & marker.
+        strategy.on_trading_iteration()
+        # Bar 2: flat odds inside cooldown -> skips decide() completely.
+        strategy.on_trading_iteration()
+        # Bar 3: odds move >= min_odds_move (0.45 -> 0.65) -> wakes decide() again and buys NO.
+        quote_state.update({"yes_bid": 0.64, "yes_ask": 0.66, "no_ask": 0.36})
+        decision_state.update({"prob": 0.45, "clarity": 1.6, "action": "BUY_NO"})
+        strategy.on_trading_iteration()
+    finally:
+        del type(strategy).agents
+        del type(strategy).cash
+
+    assert len(decide_calls) == 2
+    assert quote_calls == ["yes", "yes", "yes", "no"]
+    assert {q["type"] for q in decide_calls[0]["questions"]} == {"predicate", "score", "choice"}
+    assert len(orders) == 2
+    assert orders[0][0].asset_type == Asset.AssetType.PREDICTION_CONTRACT
+    assert orders[0][0].outcome == "yes"
+    assert orders[0][1] >= 1 and orders[0][2] == "buy"
+    assert orders[1][0].asset_type == Asset.AssetType.PREDICTION_CONTRACT
+    assert orders[1][0].outcome == "no"
+    assert orders[1][1] >= 1 and orders[1][2] == "buy"
+    assert any(name == "Implied YES Prob" for name, _, _ in lines)
+    assert any(name == "Model YES Prob" for name, _, _ in lines)
+    assert [name for name, _ in markers] == ["BUY_YES", "BUY_NO"]
+
+
+def test_new_and_pelosi_example_docs_include_tracked_marketplace_and_courses_ctas():
+    docs = Path(__file__).resolve().parents[1] / "docsrc"
+    slugs = (
+        "agents_example_diamonds_in_the_rough",
+        "agents_example_weekly_investor_views_vidiq",
+        "agents_example_model_arena",
+        "agents_example_kalshi_prediction_bot",
+        "agents_example_fast_decision_stock_momentum_bot",
+        "agents_example_fast_decision_options_credit_spread_bot",
+        "agents_example_fast_decision_news_catalyst_bot",
+        "agents_example_fast_decision_hybrid_agent_gate_bot",
+        "agents_example_fast_decision_kalshi_prediction_market_bot",
+        "agents_example_fast_decision_crypto_futures_bot",
+        "agents_example_fast_decision_topstepx_futures_bot",
+        "agents_example_nancy_pelosi_copy_trading_bot",
+        "agents_example_nancy_pelosi_trading_bot",
+    )
+    for slug in slugs:
+        text = (docs / f"{slug}.rst").read_text(encoding="utf-8")
+        assert (
+            f"https://botspot.trade/marketplace?utm_source=documentation&utm_medium=docs&utm_campaign=lumibot_ai_examples&utm_content={slug}"
+            in text
+        ), slug
+        assert (
+            f"https://botspot.trade/courses?utm_source=documentation&utm_medium=docs&utm_campaign=lumibot_ai_examples&utm_content={slug}_courses"
+            in text
+        ), slug
+        assert (
+            f"https://botspot.trade/challenges?utm_source=documentation&utm_medium=docs&utm_campaign=lumibot_ai_examples&utm_content={slug}_challenge"
+            in text
+        ), slug
+

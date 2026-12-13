@@ -19,6 +19,17 @@ class _Noop(Strategy):
 
 
 def test_backtest_window_override_warns_through_lumibot_without_touching_root(monkeypatch):
+    from lumibot.tools.lumibot_logger import get_logger as _get_lumibot_logger
+
+    monkeypatch.delenv("IS_BACKTESTING", raising=False)
+    monkeypatch.delenv("LUMIBOT_LOG_LEVEL", raising=False)
+    # Prime lumibot_logger before attaching our capture handler; if a prior test
+    # unloaded lumibot.tools.lumibot_logger from sys.modules (or reset
+    # _handlers_configured), the lazy import inside Strategy.backtest() runs
+    # _ensure_handlers_configured(), which strips pre-existing handlers from
+    # logging.getLogger("lumibot") before emitting the override warning.
+    _get_lumibot_logger("lumibot")
+
     root = logging.getLogger()
     saved_handlers = root.handlers[:]
     saved_level = root.level
@@ -33,6 +44,8 @@ def test_backtest_window_override_warns_through_lumibot_without_touching_root(mo
 
     capture = _Capture(level=logging.WARNING)
     lumibot_logger = logging.getLogger("lumibot")
+    saved_lumibot_level = lumibot_logger.level
+    lumibot_logger.setLevel(logging.WARNING)
     lumibot_logger.addHandler(capture)
 
     monkeypatch.setenv("BACKTESTING_START", "2025-01-02")
@@ -46,6 +59,7 @@ def test_backtest_window_override_warns_through_lumibot_without_touching_root(mo
         added_to_root = root.handlers[:]
     finally:
         lumibot_logger.removeHandler(capture)
+        lumibot_logger.setLevel(saved_lumibot_level)
         for handler in root.handlers[:]:
             root.removeHandler(handler)
         for handler in saved_handlers:

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 import pytz
@@ -325,7 +325,8 @@ def test_alpaca_backtesting_get_chains_lists_expired_and_active_contracts(monkey
     assert any(r.page_token == "1" for r in source._trading_client.requests), "pagination was not followed"
     for request in source._trading_client.requests:
         assert request.underlying_symbols == ["SPY"]
-        assert request.expiration_date_gte == date(2026, 8, 3)
+        # Listings cover whole expiration months (2026-11-17) so each month is cached once.
+        assert request.expiration_date_gte == date(2026, 8, 1)
         assert request.expiration_date_lte >= date(2026, 8, 3) + timedelta(days=AlpacaBacktesting.OPTION_CHAIN_MAX_DAYS)
     # Nothing past the chain horizon, even though the listing is wider.
     assert "2027-01-15" not in chains["Chains"]["CALL"]
@@ -352,9 +353,11 @@ def test_alpaca_backtesting_get_chains_caches_per_day_in_memory_and_on_disk(monk
     assert "2026-08-07" not in later["Chains"]["CALL"]  # expired before this simulated day
     assert later["Chains"]["CALL"]["2026-08-21"] == [650.0]
 
-    cached_files = list((tmp_path / "alpaca" / "option_chains").glob("SPY_2026-08-03*.json"))
-    assert cached_files, "chain was not cached on disk"
-    assert json.loads(cached_files[0].read_text())["Chains"]["CALL"]["2026-08-07"] == [640.0, 645.0]
+    # Since 2026-11-17 the contract list is cached per expiration month, not per simulated day.
+    month_file = tmp_path / "alpaca" / "option_chains" / "by_expiration_month" / "SPY_2026-08.json"
+    assert month_file.exists(), "contract list was not cached on disk"
+    rows = json.loads(month_file.read_text())
+    assert ["2026-08-07", "CALL", 640.0] in [r[:3] for r in rows] and ["2026-08-07", "CALL", 645.0] in [r[:3] for r in rows]
 
     # A fresh process reads the disk cache instead of calling Alpaca.
     fresh = _alpaca_source(monkeypatch, tmp_path)
@@ -1322,3 +1325,329 @@ def test_alpaca_stock_daily_last_price_keeps_session_marks_without_building_bars
     source._datetime = _NY_TZ.localize(datetime(2026, 8, 4, 16, 30))
     assert float(source.get_last_price(Asset("SPY"))) == 110.0
     assert built == []
+
+
+# ---------------------------------------------------------------------------
+# 5, 10, 15 and 30-minute stock bars built from the cached 1-minute series.
+# Bars are made up (seeded), in the shape the provider returns: a full day (2025-11-26) and a
+# half day (2025-11-28), provider bars labeled by start time with pre-market and after-hours
+# bars that the 1-minute cache does not hold. No market data is stored in this repository.
+# ---------------------------------------------------------------------------
+import numpy as np
+import pytest
+
+_NY = pytz.timezone("America/New_York")
+_MADE_UP_SESSIONS = (((2025, 11, 26), 390), ((2025, 11, 28), 210))  # minutes in the session
+
+
+def _made_up_minutes():
+    """Session minutes as the backtest's minute cache holds them (one row per session minute)."""
+    rng = np.random.default_rng(20251126)
+    frames = []
+    price = 100.0
+    for day, count in _MADE_UP_SESSIONS:
+        index = pd.date_range(_NY.localize(datetime(*day, 9, 30)), periods=count, freq="1min")
+        close = np.round(price + np.cumsum(rng.normal(0, 0.05, count)), 2)
+        open_ = np.round(np.concatenate([[price], close[:-1]]) + rng.normal(0, 0.01, count), 2)
+        high = np.round(np.maximum(open_, close) + np.abs(rng.normal(0, 0.03, count)), 2)
+        low = np.round(np.minimum(open_, close) - np.abs(rng.normal(0, 0.03, count)), 2)
+        volume = rng.integers(100, 50_000, count).astype(float)
+        frames.append(pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": volume},
+                                   index=index))
+        price = float(close[-1])
+    frame = pd.concat(frames)
+    frame.index.name = "timestamp"
+    return frame
+
+
+def _made_up_provider(minute_df, minutes):
+    """The provider's own series: session bars (plain arithmetic, no shared code) plus extended hours."""
+    rng = np.random.default_rng(minutes)
+    rows = {}
+    position = 0
+    for day, count in _MADE_UP_SESSIONS:
+        session = minute_df.iloc[position: position + count]
+        position += count
+        for start in range(0, count, minutes):
+            chunk = session.iloc[start: start + minutes]
+            rows[chunk.index[0]] = (chunk["open"].iloc[0], chunk["high"].max(), chunk["low"].min(),
+                                    chunk["close"].iloc[-1], chunk["volume"].sum())
+        close_at = session.index[-1] + timedelta(minutes=1)
+        extended = list(pd.date_range(_NY.localize(datetime(*day, 4, 0)), session.index[0], freq=f"{minutes}min",
+                                      inclusive="left"))
+        extended += list(pd.date_range(close_at, _NY.localize(datetime(*day, 20, 0)), freq=f"{minutes}min",
+                                       inclusive="left"))
+        for stamp in extended:
+            if rng.random() < 0.6:  # extended-hours bars exist only where something traded
+                value = round(100 + rng.normal(0, 1), 2)
+                rows[stamp] = (value, value + 0.05, value - 0.05, value, float(rng.integers(1, 900)))
+    frame = pd.DataFrame.from_dict(rows, orient="index", columns=["open", "high", "low", "close", "volume"])
+    frame = frame.sort_index()
+    frame.index.name = "timestamp"
+    return frame
+
+
+def _recorded(name):
+    """Kept name for the helpers below: returns the made-up series for a file-style name."""
+    minute_df = _made_up_minutes()
+    if "_minute_" in name:
+        return minute_df
+    return _made_up_provider(minute_df, int(name.split("_")[1].replace("minute", "")))
+
+
+def _minute_rebuild_source(tmp_path, monkeypatch, *, minute_df, provider=None, now=None):
+    """A data source holding only the 1-minute series; ``provider`` answers native requests."""
+    monkeypatch.setattr("lumibot.backtesting.alpaca_backtesting.LUMIBOT_CACHE_FOLDER", str(tmp_path))
+    monkeypatch.delenv("BACKTESTING_INTRADAY_BARS_FROM_MINUTES", raising=False)
+    source = AlpacaBacktesting.__new__(AlpacaBacktesting)
+    source.CACHE_SUBFOLDER = "alpaca"
+    source.market = "NYSE"
+    source.tzinfo = _NY
+    source._remove_incomplete_current_bar = True
+    source._refresh_cache = False
+    source._timestep = "minute"
+    source._auto_adjust = True
+    source._datetime = now or _NY.localize(datetime(2025, 11, 26, 10, 0))
+    source._data_datetime_start = _NY.localize(datetime(2025, 11, 26, 0, 0))
+    source._data_datetime_end = _NY.localize(datetime(2025, 11, 28, 23, 59))
+    asset, quote = Asset("XOM"), Asset("USD", asset_type="forex")
+    source._data_store = {source._get_asset_key(base_asset=asset, quote_asset=quote, timestep="minute"): minute_df}
+    source.native_requests = []
+
+    def native(**kwargs):
+        source.native_requests.append(kwargs["timestep"])
+        if provider is None:
+            raise AssertionError(f"provider series requested: {kwargs['timestep']}")
+        return provider
+
+    source.get_historical_prices_between_dates = native
+    return source, asset
+
+
+def _provider_answer(provider, source, now, length, timestep):
+    position = AlpacaBacktesting._newest_bar_position(provider.index, now, timestep, True)
+    return provider.iloc[max(0, position - length + 1): position + 1]
+
+
+@pytest.mark.parametrize("minutes", [5, 10, 15, 30])
+def test_intraday_bars_built_from_cached_minutes_equal_provider_bars(tmp_path, monkeypatch, minutes):
+    minute_df = _recorded("xom_minute_session_2025-11-26_2025-11-28.csv")
+    provider = _recorded(f"xom_{minutes}minute_provider_2025-11-26_2025-11-28.csv")
+    source, asset = _minute_rebuild_source(tmp_path, monkeypatch, minute_df=minute_df)
+    timestep = f"{minutes} minutes"
+
+    compared = 0
+    for day, close in ((26, (16, 0)), (28, (13, 0))):  # 2025-11-28 is a half day
+        now = _NY.localize(datetime(2025, 11, day, 9, 30))
+        end = _NY.localize(datetime(2025, 11, day, *close))
+        while now < end:
+            source._datetime = now
+            finished = int((now - now.replace(hour=9, minute=30)).total_seconds() // (minutes * 60))
+            for length in {1, 2, finished} - {0}:
+                if length > finished:
+                    continue
+                bars = source.get_historical_prices(asset, length, timestep=timestep)
+                expected = _provider_answer(provider, source, now, length, timestep)
+                got = bars.pandas_df[["open", "high", "low", "close", "volume"]]
+                assert list(got.index) == list(expected.index), (now, length)
+                assert (got.to_numpy() == expected.to_numpy()).all(), (now, length)
+                compared += len(got)
+            now += timedelta(minutes=1)
+
+    assert compared > 300
+    assert source.native_requests == []  # nothing was fetched
+
+
+def test_intraday_request_reaching_outside_the_session_uses_the_provider_series(tmp_path, monkeypatch):
+    minute_df = _recorded("xom_minute_session_2025-11-26_2025-11-28.csv")
+    provider = _recorded("xom_5minute_provider_2025-11-26_2025-11-28.csv")
+    now = _NY.localize(datetime(2025, 11, 26, 10, 0))
+    source, asset = _minute_rebuild_source(tmp_path, monkeypatch, minute_df=minute_df, provider=provider, now=now)
+
+    # 20 five-minute bars at 10:00 reach into pre-market bars only the provider series has.
+    bars = source.get_historical_prices(asset, 20, timestep="5 minutes")
+    assert source.native_requests == ["5minute"]
+    expected = _provider_answer(provider, source, now, 20, "5 minutes")
+    assert list(bars.pandas_df.index) == list(expected.index)
+    assert bars.pandas_df.index[0].time() < datetime(2025, 1, 1, 9, 30).time()
+
+    # After the close the provider series has after-hours bars; do not answer from minutes.
+    source.native_requests.clear()
+    source._datetime = _NY.localize(datetime(2025, 11, 26, 16, 30))
+    source.get_historical_prices(asset, 1, timestep="5 minutes")
+    assert source.native_requests == ["5minute"]
+
+
+@pytest.mark.parametrize("change", ["option_off", "env_off", "provider_loaded", "hourly", "crypto"])
+def test_intraday_bars_from_minutes_falls_back_to_the_provider_series(tmp_path, monkeypatch, change):
+    minute_df = _recorded("xom_minute_session_2025-11-26_2025-11-28.csv")
+    provider = _recorded("xom_5minute_provider_2025-11-26_2025-11-28.csv")
+    source, asset = _minute_rebuild_source(tmp_path, monkeypatch, minute_df=minute_df, provider=provider)
+    timestep = "5 minutes"
+    if change == "option_off":
+        source._intraday_bars_from_minutes = False
+    elif change == "env_off":
+        monkeypatch.setenv("BACKTESTING_INTRADAY_BARS_FROM_MINUTES", "false")
+    elif change == "provider_loaded":
+        quote = Asset("USD", asset_type="forex")
+        source._data_store[source._get_asset_key(base_asset=asset, quote_asset=quote, timestep="5minute")] = provider
+    elif change == "hourly":
+        timestep = "1 hour"
+    elif change == "crypto":
+        asset = Asset("BTC", asset_type=Asset.AssetType.CRYPTO)
+
+    source.get_historical_prices(asset, 2, timestep=timestep)
+    assert len(source.native_requests) == 1
+
+
+def test_intraday_bars_from_minutes_has_no_bar_where_nothing_traded(tmp_path, monkeypatch):
+    """The provider has no bar for a period without trades; the cached minutes hold filled rows."""
+    index = pd.date_range(_NY.localize(datetime(2025, 11, 26, 9, 30)), periods=30, freq="1min")
+    minute_df = pd.DataFrame({"open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0, "volume": 100.0}, index=index)
+    minute_df.loc[index[5:10], ["open", "high", "low", "close"]] = 10.0
+    minute_df.loc[index[5:10], "volume"] = 0.0  # 09:35 to 09:39: no trades, forward filled
+    provider = pd.DataFrame({"open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0, "volume": 500.0},
+                            index=index[[0, 10, 15, 20, 25]])
+    now = _NY.localize(datetime(2025, 11, 26, 9, 50))
+    source, asset = _minute_rebuild_source(tmp_path, monkeypatch, minute_df=minute_df, provider=provider, now=now)
+
+    bars = source.get_historical_prices(asset, 3, timestep="5 minutes")
+    assert source.native_requests == []
+    assert [stamp.strftime("%H:%M") for stamp in bars.pandas_df.index] == ["09:30", "09:40", "09:45"]
+
+    # Right after the quiet period the newest finished bar is not adjacent: let the provider answer.
+    source._datetime = _NY.localize(datetime(2025, 11, 26, 9, 40))
+    source.get_historical_prices(asset, 1, timestep="5 minutes")
+    assert source.native_requests == ["5minute"]
+
+
+# ---------------------------------------------------------------------------
+# A routing map whose default is Alpaca: Alpaca stays the engine, other asset types are routed
+# ---------------------------------------------------------------------------
+class _RecordingCompanion:
+    """Stands in for the routed source that serves the asset types Alpaca has no history for."""
+
+    def __init__(self):
+        self.calls = []
+        self._datetime = None
+        self._timestep = None
+
+    def get_last_price(self, asset, timestep="minute", quote=None, exchange=None, **kwargs):
+        self.calls.append(("last", asset.symbol, self._datetime, timestep))
+        return 17.25
+
+    def get_historical_prices(self, asset, length, timestep="minute", **kwargs):
+        self.calls.append(("bars", asset.symbol, self._datetime, timestep, length))
+        return "index-bars"
+
+
+def test_routing_map_with_alpaca_default_runs_in_environment_mode(monkeypatch, tmp_path):
+    _select_alpaca_through_environment(monkeypatch, tmp_path)
+    start = _NY_TZ.localize(datetime(2026, 8, 3))
+    source = AlpacaBacktesting(
+        datetime_start=start, datetime_end=_NY_TZ.localize(datetime(2026, 8, 8)),
+        config={"backtesting_data_routing": {"default": "alpaca", "index": "ibkr"}},
+    )
+    # Same defaults as BACKTESTING_DATA_SOURCE=alpaca: credentials from the environment, minute bars.
+    assert source._timestep == "minute"
+    assert source._history_before_start is True
+    assert source._other_source_routes == {"index": "ibkr"}
+
+
+def test_index_requests_go_to_the_routed_source_and_everything_else_stays_on_alpaca(monkeypatch, tmp_path):
+    _select_alpaca_through_environment(monkeypatch, tmp_path)
+    start = _NY_TZ.localize(datetime(2026, 8, 3))
+    source = AlpacaBacktesting(
+        datetime_start=start, datetime_end=_NY_TZ.localize(datetime(2026, 8, 8)),
+        config={"backtesting_data_routing": {"default": "alpaca", "index": "ibkr"}},
+    )
+    companion = _RecordingCompanion()
+    source._routed_companion = companion
+    now = _NY_TZ.localize(datetime(2026, 8, 3, 10, 0))
+    source._datetime = now
+    vix = Asset("VIX", asset_type=Asset.AssetType.INDEX)
+
+    assert source.get_last_price(vix) == 17.25
+    assert source.get_historical_prices(vix, 5, "day") == "index-bars"
+    assert source.get_quote(vix).price == 17.25
+    # The routed source answers at the simulated time of the backtest, never its own clock.
+    assert companion.calls == [
+        ("last", "VIX", now, "minute"),
+        ("bars", "VIX", now, "day", 5),
+        ("last", "VIX", now, "minute"),
+    ]
+
+    # Options and stocks never leave Alpaca.
+    assert source._other_source_for(Asset("SPY")) is None
+    contract = Asset("SPY", asset_type=Asset.AssetType.OPTION, expiration=date(2026, 8, 21), strike=650, right="CALL")
+    assert source._other_source_for(contract) is None
+
+
+def test_plain_alpaca_backtest_has_no_routed_source(monkeypatch, tmp_path):
+    _select_alpaca_through_environment(monkeypatch, tmp_path)
+    start = _NY_TZ.localize(datetime(2026, 8, 3))
+    source = AlpacaBacktesting(datetime_start=start, datetime_end=_NY_TZ.localize(datetime(2026, 8, 8)), config=None)
+    assert source._other_source_routes == {}
+    assert source._other_source_for(Asset("VIX", asset_type=Asset.AssetType.INDEX)) is None
+
+
+# 2026-11-17: an SPX option expiring on a non-monthly date got no price on any day (zero
+# trades) because Alpaca lists those contracts under the weekly root SPXW, and the Alpaca OCC
+# symbol was always built from the index root (SPX261113P07555000 instead of SPXW...).
+def _index_option(symbol, expiration, strike=7555, right="PUT"):
+    return Asset(symbol, asset_type=Asset.AssetType.OPTION, expiration=expiration, strike=strike, right=right)
+
+
+@pytest.mark.parametrize(
+    "symbol,expiration,expected",
+    [
+        ("SPX", date(2026, 11, 13), "SPXW261113P07555000"),  # weekly Friday
+        ("SPX", date(2026, 11, 17), "SPXW261117P07555000"),  # 0DTE Tuesday
+        ("SPX", date(2026, 11, 20), "SPX261120P07555000"),   # third Friday: AM-settled monthly
+        ("SPX", date(2025, 4, 17), "SPX250417P07555000"),     # Good Friday 2025-04-18: monthly moves to Thursday
+        ("NDX", date(2026, 11, 13), "NDXP261113P07555000"),
+        ("NDX", date(2026, 11, 20), "NDX261120P07555000"),
+        ("RUT", date(2026, 11, 13), "RUTW261113P07555000"),
+        ("RUT", date(2026, 11, 20), "RUT261120P07555000"),
+        ("VIX", date(2026, 11, 18), "VIX261118P07555000"),   # Wednesday 30 days before Dec 18
+        ("VIX", date(2026, 11, 10), "VIXW261110P07555000"),
+        ("XSP", date(2026, 11, 13), "XSP261113P07555000"),   # XSP has one root
+        ("SPXW", date(2026, 11, 13), "SPXW261113P07555000"), # strategy already names the weekly root
+        ("SPY", date(2026, 11, 13), "SPY261113P07555000"),
+    ],
+)
+def test_alpaca_index_option_symbol_uses_the_listed_root(monkeypatch, tmp_path, symbol, expiration, expected):
+    source = _alpaca_source(monkeypatch, tmp_path)
+    assert source._occ_symbol(_index_option(symbol, expiration)) == expected
+
+
+def test_alpaca_index_chain_includes_weekly_root_contracts(monkeypatch, tmp_path):
+    weekly, monthly = date(2026, 8, 7), date(2026, 8, 21)
+    pages = {
+        "inactive": [[
+            _contract("SPXW260807P06000000", weekly, "P", 6000, root="SPXW"),
+            _contract("SPX260821P06000000", monthly, "P", 6000, root="SPX"),
+            _contract("SPXW260821P06000000", monthly, "P", 6000, root="SPXW"),
+            _contract("SPXW260821P06100000", monthly, "P", 6100, root="SPXW"),
+        ]],
+        "active": [[]],
+    }
+    source = _alpaca_source(monkeypatch, tmp_path)
+    source._trading_client = _FakeTradingClient(pages)
+    source._datetime = _NY_TZ.localize(datetime(2026, 8, 3, 9, 30))
+
+    chains = source.get_chains(Asset("SPX"))
+
+    assert chains["Chains"]["PUT"] == {"2026-08-07": [6000.0], "2026-08-21": [6000.0, 6100.0]}
+    assert all("SPXW" in r.underlying_symbols for r in source._trading_client.requests)
+    # Listed only under SPXW, so that root is used even on the monthly date.
+    assert source._occ_symbol(_index_option("SPX", monthly, 6100)) == "SPXW260821P06100000"
+    # Listed under both: the AM-settled monthly root.
+    assert source._occ_symbol(_index_option("SPX", monthly, 6000)) == "SPX260821P06000000"
+    assert source._occ_symbol(_index_option("SPX", weekly, 6000)) == "SPXW260807P06000000"
+
+
+def test_spxw_options_are_cash_settled_index_options():
+    broker = BacktestingBroker.__new__(BacktestingBroker)
+    option = _index_option("SPXW", date(2026, 11, 13))
+    assert broker._is_cash_settled_index_option(option, Asset("SPX", asset_type=Asset.AssetType.INDEX))

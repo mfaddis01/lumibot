@@ -40,6 +40,7 @@ from lumibot.tools.binance_bulk_data import (
     perpetual_symbol,
     shared_series,
     spot_symbol,
+    cached_candles,
 )
 from tests.test_backtesting_multileg_unit import _StubStrategy
 
@@ -157,6 +158,54 @@ def test_unsupported_perpetual_symbols_say_why(raw, reason):
     assert caught.value.reason == reason
 
 
+@pytest.mark.parametrize("raw", ["BTCUSD", "BTC/USD:BTC", "BTCUSD_PERP"])
+def test_inverse_error_is_scoped_to_selected_binance_source(raw):
+    with pytest.raises(BinanceBulkDataError) as caught:
+        perpetual_symbol(Asset(raw, "crypto_future"))
+    assert caught.value.reason == "coin_margined_unsupported"
+    # A route's limitation must not declare all venues unsupported or change the instrument.
+    message = str(caught.value)
+    assert message.startswith(f"The selected Binance USD-M bulk route cannot serve {raw}.")
+    assert "USDT- and USDC-margined perpetuals" in message
+    assert "not coin-margined/inverse contracts" in message
+    assert "use the USDT-margined contract" not in message
+
+
+@pytest.mark.parametrize("source,reason", [
+    ("binance", "coin_margined_unsupported"),
+    ("ccxt:phemex", "contract_not_listed"),
+])
+def test_perpetual_unavailable_explains_existing_native_ccxt_selection(source, reason):
+    error = PerpetualDataUnavailable("Requested contract unavailable.", reason=reason,
+                                    source=source, symbol="BTC/USD:BTC")
+    message = str(error)
+    assert "Native CCXT history may be available" in message
+    assert "venue lists the exact contract and supplies the required data" in message
+    assert "automatic public routing, exchange_id selects the venue" in message
+    assert "explicit crypto_future provider routes take precedence" in message
+    assert "Preserve contract and settlement currency" in message
+
+
+def test_perpetual_unavailable_preserves_reason_source_symbol_and_proxy_limits():
+    tail = {"scope": "returned_request", "last_bar_open": "2026-08-03T23:00:00+00:00"}
+    error = PerpetualDataUnavailable("Requested contract unavailable.",
+        reason="coin_margined_unsupported", source="binance", symbol="BTC/USD:BTC",
+        observed_request_tail=tail)
+    payload = json.loads(str(error).split("PERPETUAL_DATA_UNAVAILABLE ", 1)[1])
+    assert payload == {
+        "reason": error.reason, "source": error.source, "symbol": error.symbol,
+        "asset_class": "crypto_future", "alternatives": error.alternatives,
+        "observed_request_tail": tail,
+    }
+    assert error.reason == "coin_margined_unsupported"
+    assert error.source == "binance" and error.symbol == "BTC/USD:BTC"
+    assert error.observed_request_tail is tail
+    assert {item["routing"] for item in error.alternatives} == {"bitunix", "coinbase", "ibkr"}
+    proxies = [item for item in error.alternatives if item["kind"] == "spot_proxy"]
+    assert len(proxies) == 2
+    assert all("perpetual orders cannot fill" in item["provides"] for item in proxies)
+
+
 def test_bare_coin_with_usd_quote_is_not_guessed_for_perpetuals():
     with pytest.raises(BinanceBulkDataError) as caught:
         perpetual_symbol(Asset("BTC", "crypto_future"), Asset("USD", "forex"))
@@ -182,6 +231,38 @@ def test_monthly_then_daily_files_make_one_series():
     assert frame.loc[pd.Timestamp("2026-08-01 00:00", tz="UTC"), "close"] == 62001
     # Today's daily file is never asked for (Binance publishes it tomorrow).
     assert not any("2026-08-04" in url for url in archive.calls)
+
+
+@pytest.mark.parametrize("market,prefix", [("um", "futures/um"), ("spot", "spot")])
+def test_binance_cache_refetches_newly_published_partial_final_day(monkeypatch, tmp_path, market, prefix):
+    from lumibot import constants
+    from lumibot.tools import backtest_cache, parquet_series_cache, shared_bar_cache
+
+    cache_folder = str(tmp_path / "cache")
+    monkeypatch.setattr(constants, "LUMIBOT_CACHE_FOLDER", cache_folder)
+    monkeypatch.setattr(backtest_cache, "LUMIBOT_CACHE_FOLDER", cache_folder)
+    monkeypatch.setattr(parquet_series_cache, "get_backtest_cache",
+                        lambda: backtest_cache.BacktestCacheManager(None))
+    monkeypatch.setenv("LUMIBOT_SHARED_BARS", "true")
+    shared_bar_cache._reset_process_memory()
+    archive = _Archive()
+    symbol = "EXAMPLEUSDT"
+    for day in ("2026-08-01",):
+        archive.add(f"{prefix}/daily/klines/{symbol}/1h/{symbol}-1h-{day}.zip",
+                    _kline_rows(day, 24, pd.Timedelta(hours=1), 100))
+    start, end = "2026-08-01", "2026-08-02 04:59"
+    first = cached_candles(_client(archive), market, symbol, "hour", start, end)
+    assert first.index[-1] == pd.Timestamp("2026-08-01 23:00", tz="UTC")
+    archive.add(f"{prefix}/daily/klines/{symbol}/1h/{symbol}-1h-2026-08-02.zip",
+                _kline_rows("2026-08-02", 24, pd.Timedelta(hours=1), 200))
+    shared_bar_cache._reset_process_memory()
+    second = cached_candles(_client(archive), market, symbol, "hour", start, end)
+    assert second.index[-1] == pd.Timestamp("2026-08-02 04:00", tz="UTC")
+    assert len(second) == 29
+    assert second.index.max() < pd.Timestamp(end, tz="UTC")
+    # UTC midnight remains exclusive: the next day's real bars are not leaked.
+    midnight = cached_candles(_client(archive), market, symbol, "hour", start, "2026-08-02")
+    assert midnight.index[-1] == pd.Timestamp("2026-08-01 23:00", tz="UTC")
 
 
 def test_checksum_mismatch_is_refused():
@@ -238,13 +319,83 @@ def test_binance_route_serves_perpetual_candles(monkeypatch):
     assert (spec.base, spec.quote) == ("BTC", "USDT")
 
 
-def test_window_past_published_files_is_reported_unavailable(monkeypatch):
+def test_window_past_published_files_runs_to_the_last_bar_and_says_so(monkeypatch):
     router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, _perp_archive(),
                      end="2026-08-04 05:00")
-    with pytest.raises(PerpetualDataUnavailable) as caught:
+    router._update_pandas_data(PERP, USDT, 2, "hour")  # must not raise
+    # The run ends where the data ends (last bar opens 23:00, so it closes at midnight): nothing is invented.
+    assert pd.Timestamp(router.datetime_end) == pd.Timestamp("2026-08-04 00:00", tz="UTC")
+    notice = next(n for n in router.get_data_provenance()["notices"] if n["kind"] == "data_ends_before_requested_end")
+    assert notice["symbol"] == "BTCUSDT" and notice["source"] == "binance_usdm_bulk"
+    assert notice["through"] == "2026-08-04T00:00:00+00:00"
+    assert notice["requested_end"] == "2026-08-04T04:59:00+00:00"  # the router stops one minute early
+    assert "Data for BTCUSDT ends on 2026-08-03 23:00 UTC" in notice["message"]
+
+
+def test_second_symbol_after_the_clamp_does_not_repeat_the_notice_or_move_the_end(monkeypatch):
+    router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, _perp_archive(),
+                     end="2026-08-04 05:00")
+    router._update_pandas_data(PERP, USDT, 2, "hour")
+    router._update_pandas_data(PERP, USDT, 2, "hour")
+    kinds = [n["kind"] for n in router.get_data_provenance()["notices"]]
+    assert kinds.count("data_ends_before_requested_end") == 1
+    assert pd.Timestamp(router.datetime_end) == pd.Timestamp("2026-08-04 00:00", tz="UTC")
+
+
+def test_window_entirely_after_the_published_files_still_fails(monkeypatch):
+    router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, _perp_archive(),
+                     start="2026-08-04 02:00", end="2026-08-04 05:00")
+    with pytest.raises(PerpetualDataUnavailable):
         router._update_pandas_data(PERP, USDT, 2, "hour")
-    assert caught.value.reason == "no_data_for_window"
-    assert "2026-08-03 23:00" in str(caught.value) and "PERPETUAL_DATA_UNAVAILABLE" in str(caught.value)
+
+
+def test_clamp_keeps_the_requested_timezone(monkeypatch):
+    router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, _perp_archive())
+    router.datetime_start = pd.Timestamp("2026-08-03", tz="America/New_York").to_pydatetime()
+    router.datetime_end = pd.Timestamp("2026-08-04 23:59", tz="America/New_York").to_pydatetime()
+    router._update_pandas_data(PERP, USDT, 2, "hour")
+    assert pd.Timestamp(router.datetime_end) == pd.Timestamp("2026-08-04 00:00", tz="UTC")
+    assert str(pd.Timestamp(router.datetime_end).tzinfo) == "America/New_York"
+    notice = router.get_data_provenance()["notices"][0]
+    assert notice["requested_end"] == "2026-08-05T03:59:00+00:00"
+
+
+def test_backtest_entrypoint_runs_to_the_last_bar_when_the_end_is_unpublished(monkeypatch, tmp_path):
+    from lumibot.strategies import Strategy
+    import lumibot.tools.thetadata_helper as thetadata_helper
+
+    monkeypatch.setenv("LUMIBOT_SHARED_BARS", "false")
+    monkeypatch.setattr(ThetaDataBacktestingPandas, "kill_processes_by_name", lambda *_a, **_k: None)
+    monkeypatch.setattr(thetadata_helper, "reset_theta_terminal_tracking", lambda *_a, **_k: None)
+    archive = _perp_archive()
+    seen = []
+
+    class RecordedArchiveRouter(RoutedBacktestingPandas):
+        def __init__(self, *args, **kwargs):
+            kwargs["config"] = {"backtesting_data_routing": {"crypto_future": "binance", "default": "ibkr"}}
+            super().__init__(*args, **kwargs)
+            self._registry._adapters["binance"]._client = _client(archive)
+
+    class ArchiveReader(Strategy):
+        def initialize(self):
+            self.set_market("24/7")
+            self.sleeptime = "1H"
+
+        def on_trading_iteration(self):
+            bars = self.get_historical_prices(PERP, 2, timestep="hour", quote=USDT)
+            seen.append((self.get_datetime(), None if bars is None else float(bars.df["close"].iloc[-1])))
+
+    ArchiveReader.backtest(
+        RecordedArchiveRouter, datetime(2026, 8, 3), datetime(2026, 8, 5),
+        quote_asset=USDT, budget=1000, benchmark_asset=None, risk_free_rate=0,
+        analyze_backtest=False, show_plot=False, show_tearsheet=False,
+        save_tearsheet=False, show_indicators=False, save_logfile=False,
+        save_stats_file=False, logdir=str(tmp_path),
+    )
+    assert seen, "the strategy never ran"
+    last_time = max(t for t, _ in seen)
+    assert pd.Timestamp(last_time) <= pd.Timestamp("2026-08-04 00:00", tz="UTC"), (seen[:2], seen[-2:], len(seen))
+    assert all(price is not None for _, price in seen)  # no tail without prices
 
 
 def test_unpublished_symbol_is_unavailable_with_a_hint(monkeypatch):
@@ -253,19 +404,99 @@ def test_unpublished_symbol_is_unavailable_with_a_hint(monkeypatch):
         router._update_pandas_data(Asset("PEPEUSDT", "crypto_future"), USDT, 2, "hour")
     assert caught.value.reason == "contract_not_listed"
     assert "1000PEPEUSDT" in str(caught.value)
+    payload = json.loads(str(caught.value).split("PERPETUAL_DATA_UNAVAILABLE ", 1)[1])
+    assert "observed_request_tail" not in payload
 
 
-def test_coin_margined_contract_fails_before_any_order(monkeypatch):
-    router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, _perp_archive())
+def _coinm_archive(symbol="BTCUSD_PERP"):
+    archive = _Archive()
+    hour = pd.Timedelta(hours=1)
+    archive.add(f"futures/cm/monthly/klines/{symbol}/1h/{symbol}-1h-2026-07.zip",
+                [KLINE_HEADER] + _kline_rows("2026-07-31 20:00", 4, hour, 60000))
+    archive.add(f"futures/cm/monthly/markPriceKlines/{symbol}/1h/{symbol}-1h-2026-07.zip",
+                [KLINE_HEADER] + _kline_rows("2026-07-31 20:00", 4, hour, 60010))
+    archive.add(f"futures/cm/monthly/fundingRate/{symbol}/{symbol}-fundingRate-2026-07.zip",
+                ["calc_time,funding_interval_hours,last_funding_rate",
+                 f"{int(pd.Timestamp('2026-07-31 16:00', tz='UTC').timestamp() * 1000)},8,0.0001"])
+    for day in ("2026-08-01", "2026-08-02", "2026-08-03"):
+        archive.add(f"futures/cm/daily/klines/{symbol}/1h/{symbol}-1h-{day}.zip",
+                    _kline_rows(f"{day} 00:00", 24, hour, 62000))
+    return archive
+
+
+@pytest.mark.parametrize("raw,expected", [("BTCUSD", "BTCUSD_PERP"), ("BTCUSD_PERP", "BTCUSD_PERP"),
+                                          ("BTC/USD:BTC", "BTCUSD_PERP"), ("ETHUSD", "ETHUSD_PERP")])
+def test_coin_margined_symbol(raw, expected):
+    from lumibot.tools.binance_bulk_data import coin_margined_symbol
+
+    assert coin_margined_symbol(Asset(raw, "crypto_future")) == expected
+
+
+def test_coin_margined_perpetual_reads_coin_m_files_with_inverse_terms(monkeypatch):
+    # A customer's coin-margined BTCUSD backtests failed on every route (Nov 2026).
+    # Binance publishes COIN-M candles and mark prices in the same public archive.
+    archive = _coinm_archive()
+    router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, archive)
+    router._datetime = pd.Timestamp("2026-08-03 08:00", tz="UTC").to_pydatetime()
+    asset = Asset("BTCUSD", "crypto_future")
+    bars = router.get_historical_prices(asset, 2, timestep="hour")
+    assert bars is not None and not bars.df.empty
+    assert all("futures/cm/" in url for url in archive.calls)
+    spec = router.get_contract_spec(asset)
+    assert spec.inverse is True and spec.settle == "BTC" and spec.contract_size == Decimal("100")
+    eth = router._registry._adapters["binance"].contract_spec(Asset("ETHUSD", "crypto_future"))
+    assert eth.contract_size == Decimal("10") and eth.settle == "ETH"
+    route = next(r for r in router.get_data_provenance()["observedRoutes"] if r["assetClass"] == "crypto_future")
+    assert route["priceSource"] == "binance_coinm_bulk" and route["servedSymbol"] == "BTCUSD_PERP"
+    july = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, _coinm_archive(),
+                   start="2026-07-31 20:00", end="2026-08-01 02:00")
+    mark, exact = july._registry._adapters["binance"].mark_at(asset, pd.Timestamp("2026-07-31 21:00", tz="UTC"))
+    assert mark == Decimal("60011") and exact is True
+
+
+def test_coin_margined_order_fills_in_a_coin_wallet(monkeypatch):
+    archive = _coinm_archive()
+    archive.add("futures/cm/monthly/klines/BTCUSD_PERP/1m/BTCUSD_PERP-1m-2026-07.zip",
+                [KLINE_HEADER] + _kline_rows("2026-07-31 20:00", 240, pd.Timedelta(minutes=1), 60000))
+    router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, archive,
+                     start="2026-07-31 20:00", end="2026-08-01 00:00")
+    router._datetime = pd.Timestamp("2026-07-31 20:30", tz="UTC").to_pydatetime()
+    broker = BacktestingBroker(router)
+    try:
+        strategy = _StubStrategy(broker=broker, quote_asset=Asset("BTC", "crypto"), budget=0.1,
+                                 analyze_backtest=False)
+        asset = Asset("BTCUSD", "crypto_future", leverage=5)
+        order = strategy.create_order(asset, Decimal("10"), "buy")  # 10 contracts of $100
+        broker._process_new_order(order)
+        broker._execute_filled_order(order, 60000.0, Decimal("10"), strategy)
+        assert order.status == "fill", order
+        assert broker.get_tracked_position(strategy.name, asset).quantity == 10
+    finally:
+        broker.cleanup_streams()
+
+
+def test_coin_margined_funding_comes_from_coin_m_files(monkeypatch):
+    router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, _coinm_archive(),
+                     start="2026-07-31 12:00")
+    events = router.get_funding_events(Asset("BTCUSD", "crypto_future"), pd.Timestamp("2026-07-31", tz="UTC"),
+                                       pd.Timestamp("2026-08-03 09:00", tz="UTC"))
+    assert [e["timestamp"] for e in events] == [pd.Timestamp("2026-07-31 16:00", tz="UTC")]
+
+
+def test_coin_margined_contract_not_published_is_unavailable(monkeypatch):
+    archive = _perp_archive()  # USD-M files only
+    router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, archive)
     with pytest.raises(PerpetualDataUnavailable) as caught:
         router._update_pandas_data(Asset("BTCUSD", "crypto_future"), None, 2, "hour")
-    assert caught.value.reason == "coin_margined_unsupported"
+    assert caught.value.reason == "contract_not_listed" and caught.value.symbol == "BTCUSD_PERP"
+    assert "COIN-M" in str(caught.value)
+    assert all("futures/um/" not in url for url in archive.calls)  # never substitutes BTCUSDT
 
 
 def test_binance_is_listed_as_a_perpetual_alternative(monkeypatch):
     router = _router({"crypto_future": "binance", "default": "ibkr"}, monkeypatch, _perp_archive())
     with pytest.raises(PerpetualDataUnavailable) as caught:
-        router._update_pandas_data(Asset("BTCUSD", "crypto_future"), None, 2, "hour")
+        router._update_pandas_data(Asset("BTCUSDT_260925", "crypto_future"), None, 2, "hour")
     assert "bitunix" in {item["routing"] for item in caught.value.alternatives}
 
 
@@ -392,3 +623,191 @@ def test_other_ccxt_exchange_ids_still_route_to_ccxt(monkeypatch):
     router = _router({"crypto": "kraken", "default": "ibkr"}, monkeypatch, _perp_archive())
     assert router._provider_spec_for_asset(Asset("BTC", "crypto")).provider == "ccxt"
     assert router._provider_spec_for_asset(Asset("BTC", "crypto")).ccxt_exchange_id == "kraken"
+
+
+def test_spot_window_ending_on_a_new_york_day_runs_to_the_last_utc_bar(monkeypatch):
+    # Crypto routed to Binance spot where the
+    # backtest end is the end of a New York day (04:59 UTC next day) while the newest
+    # published daily file ends at 23:59 UTC. This used to raise RoutingProviderError.
+    archive = _Archive()
+    minute = pd.Timedelta(minutes=1)
+    for day in ("2026-08-02", "2026-08-03"):
+        archive.add(f"spot/daily/klines/BTCUSDT/1m/BTCUSDT-1m-{day}.zip",
+                    _kline_rows(f"{day} 00:00", 1440, minute, 62000))
+    router = _router({"crypto": "binance", "default": "ibkr"}, monkeypatch, archive,
+                     start="2026-08-03 04:00", end="2026-08-04 04:59")
+    router._update_pandas_data(Asset("BTC", "crypto"), USDT, 30, "minute")  # must not raise
+    assert pd.Timestamp(router.datetime_end) == pd.Timestamp("2026-08-04 00:00", tz="UTC")
+    kinds = [n["kind"] for n in router.get_data_provenance()["notices"]]
+    assert "data_ends_before_requested_end" in kinds
+
+
+# -- daily bars never show an unfinished UTC day ----------------------------------------------
+def _daily_perp_archive(symbol="ETHUSDT"):
+    """One 1d kline per UTC day, Nov 1 to Nov 8 2026. Nov 8's row holds its full-day
+    low and close, which a strategy at 04:00 UTC Nov 8 must not see."""
+    archive = _Archive()
+    for offset, day in enumerate(pd.date_range("2026-11-01", "2026-11-08", freq="D")):
+        stamp = int(day.tz_localize("UTC").timestamp() * 1000)
+        price = 2200 + offset
+        if day == pd.Timestamp("2026-11-08"):
+            row = f"{stamp},2239.0,2245.31,2050.32,2126.27,9.0,{stamp + 86_399_999},1,1,1,1,0"
+        else:
+            row = f"{stamp},{price},{price + 5},{price - 5},{price + 1},1.5,{stamp + 86_399_999},1,1,1,1,0"
+        archive.add(f"futures/um/daily/klines/{symbol}/1d/{symbol}-1d-{day:%Y-%m-%d}.zip", [row])
+    return archive
+
+
+@pytest.mark.parametrize("second_call", [False, True])
+@pytest.mark.parametrize("as_tuple", [False, True])
+@pytest.mark.parametrize("route", ["binance", "public"])
+@pytest.mark.parametrize("now_utc,last_finished_open", [
+    # 23:00 New York on Nov 7 is 04:00 UTC on Nov 8: the Nov 8 UTC day is 4 hours old.
+    ("2026-11-08 04:00", "2026-11-07"),
+    # Just before and exactly at a UTC midnight.
+    ("2026-11-07 23:59", "2026-11-06"),
+    ("2026-11-08 00:00", "2026-11-07"),
+])
+def test_daily_crypto_bars_never_include_the_unfinished_utc_day(monkeypatch, route, now_utc, last_finished_open, as_tuple, second_call):
+    """No look-ahead: a daily bar is returned only after its UTC day has ended."""
+    archive = _daily_perp_archive()
+    router = _router({"crypto_future": route, "default": "ibkr"}, monkeypatch, archive,
+                     start="2026-11-01 00:00", end="2026-11-09 00:00")
+    router._registry._adapters["binance"]._client = BinanceBulkData(
+        session=archive, workers=4, now=pd.Timestamp("2026-11-10 06:00", tz="UTC"))
+    now = pd.Timestamp(now_utc, tz="UTC")
+    router._datetime = now.tz_convert("America/New_York").to_pydatetime()
+    eth = Asset("ETHUSDT", asset_type="crypto_future")
+    target = (eth, USDT) if as_tuple else eth
+    if second_call:
+        # A first read loads the series; the second read takes the cached fast path.
+        router.get_historical_prices(target, 3, timestep="day", quote=USDT)
+    bars = router.get_historical_prices(target, 3, timestep="day", quote=USDT)
+    assert bars is not None and not bars.df.empty
+    df = bars.df
+    assert 2126.27 not in set(df["close"]), df
+    assert 2050.32 not in set(df["low"]), df
+    expected_close = 2200 + (pd.Timestamp(last_finished_open) - pd.Timestamp("2026-11-01")).days + 1
+    assert float(df["close"].iloc[-1]) == expected_close, df
+    assert len(df) == 3, ("COUNT", len(df), df)
+
+
+def _daily_perp_archive_with_history(symbol="ETHUSDT"):
+    """October as a monthly 1d file plus Nov 1 to Nov 8 daily files. Each day's close is
+    its day-of-year so the test can tell which UTC day a bar is."""
+    archive = _Archive()
+    def row(day):
+        stamp = int(day.tz_localize("UTC").timestamp() * 1000)
+        c = float(day.dayofyear)
+        return f"{stamp},{c - 1},{c + 5},{c - 5},{c},1.5,{stamp + 86_399_999},1,1,1,1,0"
+    archive.add(f"futures/um/monthly/klines/{symbol}/1d/{symbol}-1d-2026-10.zip",
+                [KLINE_HEADER] + [row(d) for d in pd.date_range("2026-10-01", "2026-10-31", freq="D")])
+    for day in pd.date_range("2026-11-01", "2026-11-08", freq="D"):
+        archive.add(f"futures/um/daily/klines/{symbol}/1d/{symbol}-1d-{day:%Y-%m-%d}.zip", [row(day)])
+    return archive
+
+
+@pytest.mark.parametrize("route", ["binance", "public"])
+def test_daily_strategy_backtest_never_sees_the_unfinished_utc_day(monkeypatch, tmp_path, route):
+    """Full backtest: a 24/7 strategy waking once a day reads 21 daily bars. Each newest bar
+    must be a UTC day that has already ended at the strategy's clock."""
+    from lumibot.strategies import Strategy
+    import lumibot.tools.thetadata_helper as thetadata_helper
+
+    monkeypatch.setenv("LUMIBOT_SHARED_BARS", "false")
+    monkeypatch.setattr(ThetaDataBacktestingPandas, "kill_processes_by_name", lambda *_a, **_k: None)
+    monkeypatch.setattr(thetadata_helper, "reset_theta_terminal_tracking", lambda *_a, **_k: None)
+    archive = _daily_perp_archive_with_history()
+    seen = []
+    eth = Asset("ETHUSDT", asset_type="crypto_future")
+
+    class RecordedArchiveRouter(RoutedBacktestingPandas):
+        def __init__(self, *args, **kwargs):
+            kwargs["config"] = {"backtesting_data_routing": {"crypto_future": route, "default": "ibkr"}}
+            super().__init__(*args, **kwargs)
+            self._registry._adapters["binance"]._client = BinanceBulkData(
+                session=archive, workers=4, now=pd.Timestamp("2026-11-10 06:00", tz="UTC"))
+
+    class DailyReader(Strategy):
+        def initialize(self):
+            self.set_market("24/7")
+            self.sleeptime = "1D"
+
+        def on_trading_iteration(self):
+            bars = self.get_historical_prices(eth, 21, "day", quote=USDT)
+            df = None if bars is None else bars.df
+            seen.append((pd.Timestamp(self.get_datetime()), None if df is None or df.empty else df.copy()))
+
+    DailyReader.backtest(
+        RecordedArchiveRouter, datetime(2026, 11, 1), datetime(2026, 11, 7, 23, 59),
+        quote_asset=USDT, budget=100000, benchmark_asset=None, risk_free_rate=0,
+        analyze_backtest=False, show_plot=False, show_tearsheet=False,
+        save_tearsheet=False, show_indicators=False, save_logfile=False,
+        save_stats_file=False, logdir=str(tmp_path),
+    )
+    assert seen, "the strategy never ran"
+    for now, df in seen:
+        assert df is not None, now
+        now_utc = now.tz_convert("UTC")
+        last_finished = (now_utc.normalize() - pd.Timedelta(days=1))
+        newest_close = float(df["close"].iloc[-1])
+        assert newest_close <= last_finished.dayofyear, (str(now), newest_close, df.tail(3))
+        # A request for 21 daily bars returns 21 finished bars, not 20 (the forming day is
+        # dropped, so the slice must reach one row further back).
+        assert len(df) == 21, ("COUNT", str(now), len(df))
+        assert newest_close == last_finished.dayofyear, ("NEWEST", str(now), newest_close)
+
+
+@pytest.mark.parametrize("route", ["binance", "public"])
+def test_daily_market_order_fills_at_the_next_bar_open_after_the_order(monkeypatch, tmp_path, route):
+    """LumiBot fill contract: an order fills at the next available price AFTER the order time,
+    never at a price from before it. On 24/7 daily bars an order placed at 00:00 New York
+    (04:00 UTC, four hours into the Nov 1 UTC day) fills at the open of the next bar, the
+    Nov 2 UTC day. The open of the Nov 1 UTC day is a price from before the order (4.6.107
+    regression), and Oct 31's open is older still."""
+    from lumibot.strategies import Strategy
+    import lumibot.tools.thetadata_helper as thetadata_helper
+
+    monkeypatch.setenv("LUMIBOT_SHARED_BARS", "false")
+    monkeypatch.setattr(ThetaDataBacktestingPandas, "kill_processes_by_name", lambda *_a, **_k: None)
+    monkeypatch.setattr(thetadata_helper, "reset_theta_terminal_tracking", lambda *_a, **_k: None)
+    archive = _daily_perp_archive_with_history()
+    fills = []
+    submitted = []
+    eth = Asset("ETHUSDT", asset_type="crypto_future")
+
+    class RecordedArchiveRouter(RoutedBacktestingPandas):
+        def __init__(self, *args, **kwargs):
+            kwargs["config"] = {"backtesting_data_routing": {"crypto_future": route, "default": "ibkr"}}
+            super().__init__(*args, **kwargs)
+            self._registry._adapters["binance"]._client = BinanceBulkData(
+                session=archive, workers=4, now=pd.Timestamp("2026-11-10 06:00", tz="UTC"))
+
+    class BuyOnce(Strategy):
+        def initialize(self):
+            self.set_market("24/7")
+            self.sleeptime = "1D"
+
+        def on_trading_iteration(self):
+            if self.first_iteration:
+                self.get_historical_prices(eth, 5, "day", quote=USDT)
+                submitted.append(pd.Timestamp(self.get_datetime()))
+                self.submit_order(self.create_order(eth, 1, "buy", quote=USDT))
+
+        def on_filled_order(self, position, order, price, quantity, multiplier):
+            fills.append((pd.Timestamp(self.get_datetime()), float(price)))
+
+    BuyOnce.backtest(
+        RecordedArchiveRouter, datetime(2026, 11, 1), datetime(2026, 11, 4, 23, 59),
+        quote_asset=USDT, budget=100000, benchmark_asset=None, risk_free_rate=0,
+        analyze_backtest=False, show_plot=False, show_tearsheet=False,
+        save_tearsheet=False, show_indicators=False, save_logfile=False,
+        save_stats_file=False, logdir=str(tmp_path),
+    )
+    assert fills, "the order never filled"
+    when, price = fills[0]
+    order_time = submitted[0].tz_convert("UTC")
+    next_bar_open_time = order_time.normalize() + pd.Timedelta(days=1)  # first bar opening after the order
+    assert next_bar_open_time > order_time
+    # Each archive row's open is its day-of-year minus 1: Nov 2 opens at 305.
+    assert price == float(next_bar_open_time.dayofyear - 1), (str(order_time), str(when), price)

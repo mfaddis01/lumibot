@@ -167,7 +167,7 @@ Use ``OptionsHelper.find_strike_for_delta(...)`` instead of scanning strikes. Al
 2b) See a whole expiry at once (chain snapshot)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``find_strike_for_delta`` returns the listed strike (within $20 below to $30 above the underlying price) whose delta is closest to the target, skipping strikes with no real price. Ties go to the smaller absolute delta (further out of the money), then to the lower strike. It starts at the strike nearest a Black-Scholes estimate and walks outward on each side until three priced strikes in a row are past the target and farther from it than the best so far; because delta falls as the strike rises, no strike beyond can be closer. Live trading and backtests use the same code, so the same prices give the same strike. In live trading, data sources with a bulk quote call (Alpaca, Schwab) load every candidate's quote in one request; others ask about 10 to 15 strikes one at a time. The pick is remembered for the current bar only.
+``find_strike_for_delta`` returns the listed strike whose delta is closest to the target, however far it is from the underlying price (when a data source lists no chain, whole-dollar strikes from $20 below to $30 above are tried), skipping strikes with no real price. Ties go to the smaller absolute delta (further out of the money), then to the lower strike. It starts at the strike nearest a Black-Scholes estimate and walks outward on each side until three priced strikes in a row are past the target and farther from it than the best so far; because delta falls as the strike rises, no strike beyond can be closer. Live trading and backtests use the same code, so the same prices give the same strike. In live trading, data sources with a bulk quote call (Alpaca, Schwab) load every candidate's quote in one request; others ask about 10 to 15 strikes one at a time. The pick is remembered for the current bar only.
 
 ``get_option_chain_snapshot`` returns one row per strike for one expiry and side, with the price, bid, ask, implied volatility and delta at the current backtest or live time. Data sources that can load many contracts at once (Alpaca backtests) are asked once for all strikes. Each strike uses the same price and greeks rules as ``find_strike_for_delta``, so the numbers match what a search sees. Missing prices stay ``None``.
 
@@ -356,8 +356,17 @@ API Reference
 Package quote integrity
 -----------------------
 
-``calculate_multileg_limit_price`` requires valid bid/ask quotes for every
-option leg. Missing, failed, nonfinite, negative or crossed quotes return
-``None`` for the entire package, never a partial-leg price. The supported
-styles are ``best``, ``mid`` and ``fastest``; other styles raise ``ValueError``.
-The result remains a signed per-unit price, not a fill guarantee.
+``calculate_multileg_limit_price`` requires a non-empty list of valid ``Order``
+objects and valid bid/ask quotes for every option leg. Empty lists, ``None`` or
+malformed order entries, and missing, failed, nonfinite, negative or crossed
+quotes return ``None`` for the entire package, never a partial-leg price. The
+supported styles are ``best``, ``mid`` and ``fastest``; other styles raise
+``ValueError``. The result is the signed net price of one reduced package
+(for example, six long and three short contracts price one 2:1 package, not
+all three packages), not a fill guarantee.
+
+Similarly, ``execute_orders`` validates that the order list is non-empty and
+contains no ``None`` or malformed entries before pricing or submitting; invalid
+inputs log an error and return ``False`` cleanly without raising ``AttributeError``.
+``build_call_orders`` and ``build_put_orders`` continue to return ``(None, None)``
+when a leg cannot be priced.

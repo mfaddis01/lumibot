@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections import OrderedDict, deque
 from copy import deepcopy
@@ -12,6 +13,12 @@ from .broker import Broker, LumibotBrokerAPIError
 from lumibot.brokers.broker import ORDER_NATIVE, ORDER_SIMULATED, ORDER_UNSUPPORTED, OrderSupport  # noqa: F401
 
 logger = LazyLogger(__name__)
+
+# Exchanges whose ccxt adapter passes ``timeInForce`` through unmapped and whose API
+# uses its own words. Phemex answers GTC/IOC/FOK with 39999 "Error in place order".
+_NATIVE_TIME_IN_FORCE = {
+    "phemex": {"GTC": "GoodTillCancel", "IOC": "ImmediateOrCancel", "FOK": "FillOrKill", "PO": "PostOnly"},
+}
 TYPE_CHECKING = False
 json = LazyModule("json")
 datetime = LazyModule("datetime")
@@ -74,6 +81,8 @@ class Ccxt(Broker):
         self._order_stream_generation = 0
         self._order_bootstrap_lock = Lock()
         self._rest_order_buffer = None
+        self._order_read_markets = None
+        self._closed_order_read_days = None
         super().__init__(name="ccxt", config=config, data_source=data_source, max_workers=max_workers, **kwargs)
 
         # Override default market setting for crypto to be 24/7, but still respect config/env if set
@@ -107,6 +116,34 @@ class Ccxt(Broker):
                          contract_spec=self.get_contract_spec(market["symbol"]))
         return Asset(market["base"], asset_type="crypto")
 
+    def get_order_size_rules(self, asset, quote=None):
+        """Smallest order and quantity step from the exchange's market info.
+
+        The published amount minimum when there is one, else the amount step (Phemex
+        BTC/USDT:USDT publishes only a 0.001 step). Contract markets size in contracts.
+        """
+        import ccxt
+        from decimal import Decimal
+
+        market = self.get_market(asset, quote)
+        precision = (market.get("precision") or {}).get("amount")
+        step = None
+        if precision is not None:
+            mode = getattr(self.api, "precisionMode", ccxt.DECIMAL_PLACES)
+            if mode == ccxt.TICK_SIZE:
+                step = Decimal(str(precision))
+            elif mode == ccxt.DECIMAL_PLACES:
+                step = Decimal(1).scaleb(-int(precision))
+        minimum = ((market.get("limits") or {}).get("amount") or {}).get("min")
+        contract = bool(market.get("contract"))
+        size = market.get("contractSize")
+        return {
+            "min_quantity": Decimal(str(minimum)) if minimum is not None else step,
+            "quantity_step": step,
+            "contract_size": Decimal(str(size)) if contract and size is not None else None,
+            "quantity_unit": "contracts" if contract else "base",
+        }
+
     def get_contract_spec(self, asset, quote=None):
         from lumibot.entities import ContractSpec
 
@@ -121,9 +158,11 @@ class Ccxt(Broker):
             if side is not None and str(side).lower() in ("long", "short"):
                 return str(side).lower()
         # Position index: 1 = buy-side hedge leg, 2 = sell-side hedge leg, 0 = one-way.
-        index = str(info.get("positionIdx", "")).strip()
-        if index in ("1", "2"):
-            return "long" if index == "1" else "short"
+        # Phemex order lists name the leg the same way in posSide (1 Long, 2 Short, 3 Merged).
+        for index in (info.get("positionIdx"), info.get("posSide")):
+            index = str("" if index is None else index).strip()
+            if index in ("1", "2"):
+                return "long" if index == "1" else "short"
         side = str(response.get("side") or "").lower()
         # Unified positions name their leg long/short; orders say buy/sell, which is not a leg.
         return side if response.get("hedged") and side in ("long", "short") else None
@@ -163,11 +202,12 @@ class Ccxt(Broker):
                         error = {}
                     if not isinstance(error, dict):
                         error = {}
-                    # Retired catalog entries can outlive their settlement API.
-                    # Still read inactive wallets when supported, and preserve
-                    # auth/network/active-market failures instead of hiding them.
-                    if str(error.get("code")) == "39108" and all(m.get("active") is False for m in markets):
-                        logger.warning("Phemex no longer supports settlement %s for its retired markets", settle)
+                    # 39108 "Currency not supported.": this account has no wallet in
+                    # that settlement currency, so it holds nothing there. Retired
+                    # catalog entries cause it on mainnet; the testnet lists a USD
+                    # contract with no USD wallet. Other errors still raise.
+                    if str(error.get("code")) == "39108":
+                        logger.warning("Phemex has no %s settlement wallet for this account; skipping it", settle)
                         continue
                     raise
                 data = response.get("data") or {}
@@ -513,9 +553,29 @@ class Ccxt(Broker):
         )
         order.reduce_only = response.get("reduceOnly") or (response.get("info") or {}).get("reduceOnly", False)
         order.set_identifier(response["id"])
-        order.status = response.get("status") or "new"
+        order.status = self._unified_order_status(response)
+        filled = response.get("filled")
+        if filled:
+            order.filled_quantity = filled
+        for field, timestamp in (
+            ("broker_create_date", response.get("timestamp")),
+            ("broker_update_date", response.get("lastTradeTimestamp") or response.get("lastUpdateTimestamp")),
+        ):
+            if timestamp:
+                setattr(order, field, datetime.datetime.fromtimestamp(timestamp / 1000, tz=datetime.timezone.utc))
         order.update_raw(response)
         return order
+
+    @staticmethod
+    def _unified_order_status(response):
+        """CCXT ``closed`` means finished, not filled: Phemex also maps Deactivated to it."""
+        status = response.get("status") or "new"
+        if status != "closed":
+            return status
+        filled = response.get("filled")
+        if filled is None:
+            return status  # executed amount unknown: neither a fill nor a cancel can be claimed
+        return "fill" if filled else "canceled"
 
     def _pull_broker_order(self, identifier):
         order = self.get_tracked_order(identifier) or self._submitted_orders.get(str(identifier))
@@ -536,10 +596,111 @@ class Ccxt(Broker):
             params["tradeType"] = "MARGIN_TRADE"
         return self.api.fetch_closed_orders(params=params)
 
+    def set_order_read_markets(self, symbols):
+        """Limit open-order reads to these markets, or ``None`` for the whole account.
+
+        Some exchanges answer open orders one market at a time (Phemex). A broker
+        built without a stream then scans every active market: 322 requests on
+        Phemex, about 39 seconds of rate limiting per read. A reader that shows
+        one market (a chart, a single-order check) names it here and the read asks
+        about that market only. Unknown markets are refused so a wrong name never
+        reads as "no orders".
+        """
+        if symbols is None:
+            self._order_read_markets = None
+            return
+        self._ensure_markets_loaded()
+        resolved = []
+        for symbol in symbols:
+            market = self.api.markets.get(symbol)
+            if market is not None:
+                resolved.append(market["symbol"])
+                continue
+            # A crypto asset is often named by its base alone ("BTC"), as order rows are.
+            # Read each active market of that base: a handful of requests, not every market.
+            same_base = [
+                item["symbol"]
+                for item in self.api.markets.values()
+                if "/" not in str(symbol)
+                and str(item.get("base") or "").upper() == str(symbol).upper()
+                and item.get("active") is not False
+            ]
+            if not same_base:
+                raise ValueError(f"{self.api.id} has no market {symbol!r} to read orders from")
+            resolved.extend(name for name in same_base if name not in resolved)
+        self._order_read_markets = resolved
+
+    def set_closed_order_read_window(self, days):
+        """Also return finished orders from the last ``days`` for the named markets.
+
+        Applies only with ``set_order_read_markets``, because many exchanges answer
+        order history one market at a time. ``None`` returns to open orders only.
+        """
+        self._closed_order_read_days = days
+
+    def _recent_closed_order_rows(self):
+        if not self._closed_order_read_days or self._order_read_markets is None:
+            return []
+        if not self.api.has.get("fetchClosedOrders"):
+            return []
+        now = datetime.datetime.now(datetime.timezone.utc)
+        since = int((now - datetime.timedelta(days=self._closed_order_read_days)).timestamp() * 1000)
+        rows = []
+        for symbol in self._order_read_markets:
+            try:
+                rows.extend(self.api.fetch_closed_orders(symbol, since=since, limit=100))
+            except Exception as exc:  # History is an extra: open orders must still load.
+                logger.warning(f"{self.api.id} closed-order read failed for {symbol}: {exc}")
+        return rows
+
+    def _pull_all_orders(self, strategy_name, strategy_object):
+        rows = list(self._pull_broker_all_orders())
+        seen = {str(row.get("id")) for row in rows}
+        rows.extend(row for row in self._recent_closed_order_rows() if str(row.get("id")) not in seen)
+        return self._parse_broker_orders(rows, strategy_name, strategy_object=strategy_object)
+
+    def _order_scan_markets(self):
+        if self._order_read_markets is not None:
+            return list(self._order_read_markets)
+        return [market["symbol"] for market in self.api.markets.values() if market.get("active") is not False]
+
+    @staticmethod
+    def _is_phemex_missing_symbol_error(exc):
+        """Return True when Phemex reports a catalog symbol is missing/delisted (code 10500)."""
+        if type(exc).__name__ == "BadSymbol":
+            return True
+        text = str(exc)
+        lowered = text.lower()
+        return "failed to find symbol" in lowered or '"code":10500' in lowered or '"code": 10500' in lowered
+
+    def _fetch_phemex_open_orders(self, symbols):
+        """Fetch open orders for Phemex symbols, tolerating stale/delisted catalog entries on multi-market scans."""
+        rows = []
+        skipped_errors = []
+        succeeded = 0
+        for symbol in symbols:
+            try:
+                rows.extend(self.api.fetch_open_orders(symbol))
+                succeeded += 1
+            except Exception as exc:
+                if len(symbols) > 1 and self._is_phemex_missing_symbol_error(exc):
+                    logger.warning(f"phemex open-order read skipped missing symbol {symbol}: {exc}")
+                    skipped_errors.append(exc)
+                    continue
+                raise
+        if symbols and succeeded == 0 and skipped_errors:
+            raise skipped_errors[0]
+        return rows
+
     def _pull_broker_all_orders(self):
         """Get the broker open orders"""
         if self.api.id == "phemex":
             self._ensure_markets_loaded()
+            # When the caller explicitly scoped open-order reads (e.g., a single-order
+            # cancel/modify or single-chart read), query only those markets instead of
+            # bootstrapping all ~700 Phemex markets over REST.
+            if self._order_read_markets is not None:
+                return self._fetch_phemex_open_orders(self._order_scan_markets())
             if self.stream is not None:
                 scopes = []
                 if any(m.get("spot") for m in self.api.markets.values()):
@@ -559,12 +720,9 @@ class Ccxt(Broker):
                     return [dict(order) for order in self._stream_orders.values()
                             if order.get("status") in ("open", "new", "pending")]
             # Phemex REST requires a market symbol. A stream-disabled account
-            # needs the full discovery scan to avoid losing external orders.
-            orders = []
-            for market in self.api.markets.values():
-                if market.get("active") is not False:
-                    orders.extend(self.api.fetch_open_orders(market["symbol"]))
-            return orders
+            # needs the full discovery scan to avoid losing external orders,
+            # unless the reader named the markets it shows.
+            return self._fetch_phemex_open_orders(self._order_scan_markets())
 
         if self.stream is not None and self.api.apiKey:
             self.stream.subscribe("watch_orders")
@@ -604,10 +762,12 @@ class Ccxt(Broker):
             generation = self._order_stream_generation
             self._rest_order_buffer = []
         try:
-            rows = []
-            for market in self.api.markets.values():
-                if market.get("active") is not False:
-                    rows.extend(self.api.fetch_open_orders(market["symbol"]))
+            active_symbols = [
+                market["symbol"]
+                for market in self.api.markets.values()
+                if market.get("active") is not False
+            ]
+            rows = self._fetch_phemex_open_orders(active_symbols)
         except Exception:
             with self._lock:
                 self._rest_order_buffer = None
@@ -724,7 +884,8 @@ class Ccxt(Broker):
             if trailing_params:
                 params.update(trailing_params)
             if order.time_in_force and order.time_in_force.lower() != "day":
-                params["timeInForce"] = order.time_in_force.upper()
+                time_in_force = order.time_in_force.upper()
+                params["timeInForce"] = _NATIVE_TIME_IN_FORCE.get(self.api.id, {}).get(time_in_force, time_in_force)
             if getattr(order, "reduce_only", False):
                 params["reduceOnly"] = True
             if order.position_side is not None:
@@ -823,11 +984,44 @@ class Ccxt(Broker):
         """Cancel using the unified market identity; only confirm terminal responses."""
         pair = self.get_market(order.pair or order.asset, order.quote)["symbol"]
         params = self._position_request_params(order)
-        response = self.api.cancel_order(order.identifier, pair, **({"params": params} if params else {}))
+        response = self._with_position_mode_retry(
+            order, params,
+            lambda attempt: self.api.cancel_order(order.identifier, pair, **({"params": attempt} if attempt else {})),
+        )
         if str(response.get("id")) == str(order.identifier) and response.get("status") in ("canceled", "cancelled", "expired"):
             with self._lock:
                 self._apply_ccxt_order_observation(order, response)
         return response
+
+    _POSITION_MODE_MISMATCH = re.compile(r'"code"\s*:\s*"?20004\b|TE_ERR_INCONSISTENT_POS_MODE')
+
+    def _with_position_mode_retry(self, order, params, call):
+        """Send a cancel or amend once more in the account's other Phemex position mode.
+
+        Phemex open-order rows do not always name the hedge leg, so an order read back
+        from the exchange can reach cancel/amend with no leg. ccxt then sends
+        ``posSide="Merged"`` and a Hedge-mode account refuses it with 20004
+        (TE_ERR_INCONSISTENT_POS_MODE); a remembered leg on a One-Way account is refused
+        the same way. Phemex changed nothing on that refusal, so one resend in the other
+        form is safe. The leg comes from the order itself: an opening buy or a closing
+        sell is the Long leg. Any other error, or a second 20004, is raised unchanged.
+        """
+        try:
+            return call(params)
+        except Exception as exc:
+            if self.api.id != "phemex" or not self._POSITION_MODE_MISMATCH.search(str(exc)):
+                raise
+            if params.get("posSide") in ("Long", "Short"):
+                leg = None
+            else:
+                leg = "long" if (str(order.side).lower() == "buy") != bool(getattr(order, "reduce_only", False)) else "short"
+            retry = {key: value for key, value in params.items() if key != "posSide"}
+            retry["posSide"] = leg.capitalize() if leg else "Merged"
+            logger.info("Phemex position mode differs for order %s; resending once as %s", order.identifier,
+                        retry["posSide"])
+            response = call(retry)
+            order.position_side = leg
+            return response
 
     def _position_request_params(self, order):
         if order.position_side is None:
@@ -864,8 +1058,12 @@ class Ccxt(Broker):
         order_type = {"stop": "market", "stop_limit": "limit", "smart_limit": "limit"}.get(
             order.order_type, order.order_type,
         )
-        response = self.api.edit_order(order.identifier, pair, order_type, order.side,
-                                       self.api.amount_to_precision(pair, order.quantity), price, params=params)
+        amount = self.api.amount_to_precision(pair, order.quantity)
+        response = self._with_position_mode_retry(
+            order, params,
+            lambda attempt: self.api.edit_order(order.identifier, pair, order_type, order.side, amount, price,
+                                                params=attempt),
+        )
         if limit_price is not None:
             order.limit_price = Decimal(str(price))
         if stop_price is not None:
@@ -965,7 +1163,8 @@ class Ccxt(Broker):
                                  for tx in order.transactions), Decimal("0"))
             cost = response.get("cost")
             average = response.get("average")
-            if cost is None and average is not None:
+            # Some exchange replies leave cost at zero on a real fill but report the average.
+            if (cost is None or Decimal(str(cost)) == 0) and average:
                 average = Decimal(str(average))
                 cost = filled * size / average if inverse else filled * size * average
             if cost is None:
